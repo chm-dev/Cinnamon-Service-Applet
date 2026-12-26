@@ -54,8 +54,11 @@ class StackStatusApplet extends Applet.Applet {
         this._populateMenu(this.menu);
 
         // --- right-click (applet) context menu: same submenus ----------------
-        // finalizeContextMenu() appends About/Remove after these.
-        this._populateMenu(this._applet_context_menu);
+        // finalizeContextMenu() appends About/Remove after these, once,
+        // at load. Keep our own items tracked so _rebuildContextMenu()
+        // can replace just ours and leave the base class's cached items
+        // (separator/About/Remove) untouched.
+        this._contextItems = this._populateMenu(this._applet_context_menu, true);
 
         this.actor.connect('button-release-event', (actor, event) => {
             if (event.get_button() === Clutter.BUTTON_PRIMARY) {
@@ -165,11 +168,7 @@ class StackStatusApplet extends Applet.Applet {
         }
     }
 
-    // Rebuild widgets (and the left-click menu) when services.json changed.
-    // The right-click context menu is deliberately left alone: the base
-    // class caches its About/Remove actors, and PopupMenu.removeAll()
-    // destroys them, so it cannot be rebuilt safely. It refreshes on the
-    // next cinnamon restart.
+    // Rebuild widgets and both menus when services.json changed.
     _maybeReloadConfig() {
         let mtime;
         try {
@@ -189,13 +188,33 @@ class StackStatusApplet extends Applet.Applet {
         this._services = svcs;
         this._buildWidgets(this._panelHeight);
         this._rebuildMainMenu();
+        this._rebuildContextMenu();
     }
 
     _rebuildMainMenu() {
         // PopupMenuBase has no removeMenuItem() in this Cinnamon build;
-        // removeAll() is the supported way to clear a menu.
+        // removeAll() is the supported way to clear a menu. The left-click
+        // menu is ours alone, so nothing cached needs preserving.
         this.menu.removeAll();
         this._populateMenu(this.menu);
+    }
+
+    _rebuildContextMenu() {
+        // The context menu also holds the base class's separator,
+        // About/Configure and Remove items. finalizeContextMenu() creates
+        // them once (cached as context_menu_item_*) and only runs at
+        // load / orientation change, so removeAll() here would destroy
+        // actors it can never recreate. Destroy only the items we added
+        // (tracked in _contextItems), then re-insert the new ones at the
+        // front so they stay above the separator.
+        for (const item of this._contextItems || []) {
+            try {
+                item.destroy();
+            } catch (e) {
+                // Already destroyed; keep rebuilding the rest.
+            }
+        }
+        this._contextItems = this._populateMenu(this._applet_context_menu, true);
     }
 
     // --- widgets ---------------------------------------------------------------
@@ -213,22 +232,24 @@ class StackStatusApplet extends Applet.Applet {
 
         // Groups are distributed into columns by _distributeColumns():
         // one per column in a short panel, up to two per column in a
-        // tall one. Each group expands and centres itself.
+        // tall one. Each group expands and left-aligns itself, so the
+        // dots line up at the left edge of their column regardless of
+        // how wide the label text is.
         for (const svc of this._services) {
-            // Expand + centre via actor properties: this St.BoxLayout GIR
+            // Expand + align via actor properties: this St.BoxLayout GIR
             // exposes neither add(params) nor pack_start, so the layout
             // honours these Clutter properties instead.
             const group = new St.BoxLayout({
                 vertical: false,
                 x_expand: true,
                 y_expand: true,
-                x_align: Clutter.ActorAlign.CENTER,
+                x_align: Clutter.ActorAlign.START,
                 y_align: Clutter.ActorAlign.CENTER,
             });
             group.set_style('spacing: 4px;');
             const dot = new St.Label({
                 text: '●',
-                x_align: Clutter.ActorAlign.CENTER,
+                x_align: Clutter.ActorAlign.START,
                 y_align: Clutter.ActorAlign.CENTER,
             });
             this._setDotStyle(dot, false);
@@ -274,7 +295,7 @@ class StackStatusApplet extends Applet.Applet {
                 vertical: true,
                 x_expand: true,
                 y_expand: true,
-                x_align: Clutter.ActorAlign.CENTER,
+                x_align: Clutter.ActorAlign.START,
                 y_align: Clutter.ActorAlign.CENTER,
             });
             col.set_style('spacing: 0px;');
@@ -356,17 +377,21 @@ class StackStatusApplet extends Applet.Applet {
         return item;
     }
 
-    _addServiceSubmenu(menu, svc) {
+    // Each _add* helper returns the menu item it added; `position`
+    // (undefined = append) is only used for the context menu, whose
+    // base-class items must stay at the end.
+    _addServiceSubmenu(menu, svc, position) {
         const sub = new PopupMenu.PopupSubMenuMenuItem(svc.name);
         this._addSubItem(sub, 'Start ' + svc.name, () => this._runSystemctl('start', svc.unit));
         this._addSubItem(sub, 'Stop ' + svc.name, () => this._runSystemctl('stop', svc.unit));
         this._addSubItem(sub, 'Restart ' + svc.name, () => this._runSystemctl('restart', svc.unit));
         this._addSubItem(sub, 'Logs: ' + svc.name, () =>
             this._openTerminal(['journalctl', '--user', '-fu', svc.unit]));
-        menu.addMenuItem(sub);
+        menu.addMenuItem(sub, position);
+        return sub;
     }
 
-    _addAllSubmenu(menu) {
+    _addAllSubmenu(menu, position) {
         const sub = new PopupMenu.PopupSubMenuMenuItem('All services');
         this._addSubItem(sub, 'Start all', () => this._run([MANAGE_SCRIPT, 'start']));
         this._addSubItem(sub, 'Restart all', () => this._run([MANAGE_SCRIPT, 'restart']));
@@ -374,22 +399,29 @@ class StackStatusApplet extends Applet.Applet {
         this._addSubItem(sub, 'Logs (all)', () => this._openTerminal([MANAGE_SCRIPT, 'logs']));
         this._addSubItem(sub, 'Status (all)', () => this._openTerminal([MANAGE_SCRIPT, 'status']));
         this._addSubItem(sub, 'Refresh status now', () => this._refresh());
-        menu.addMenuItem(sub);
+        menu.addMenuItem(sub, position);
+        return sub;
     }
 
     // Top-level (not inside any submenu) edit entry point. The GUI editor
     // has a Raw JSON tab, so there is no separate raw-JSON menu item.
-    _addEditItems(menu) {
+    _addEditItems(menu, position) {
         const gui = new PopupMenu.PopupMenuItem('Edit services…');
         gui.connect('activate', () => this._run([MANAGE_SCRIPT, 'edit-gui']));
-        menu.addMenuItem(gui);
+        menu.addMenuItem(gui, position);
+        return gui;
     }
 
-    _populateMenu(menu) {
+    // With insertAtStart, items go in at positions 0, 1, 2, … (each
+    // insert pushes existing items right), so they land above the
+    // context menu's separator/About/Remove. Returns the added items.
+    _populateMenu(menu, insertAtStart = false) {
+        const items = [];
         for (const svc of this._services)
-            this._addServiceSubmenu(menu, svc);
-        this._addAllSubmenu(menu);
-        this._addEditItems(menu);
+            items.push(this._addServiceSubmenu(menu, svc, insertAtStart ? items.length : undefined));
+        items.push(this._addAllSubmenu(menu, insertAtStart ? items.length : undefined));
+        items.push(this._addEditItems(menu, insertAtStart ? items.length : undefined));
+        return items;
     }
 }
 
