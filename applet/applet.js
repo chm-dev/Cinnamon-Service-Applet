@@ -16,7 +16,10 @@ const FALLBACK_SERVICES = [
     { id: 'dsh-web', label: 'DSH', name: 'DSH web', unit: 'dsh-web.service' },
 ];
 const MAX_SERVICES = 6;
+const MAX_READOUTS = 6;
 const DEFAULT_POLL_SECONDS = 5;
+const DEFAULT_READOUT_TIMEOUT_SECONDS = 3;
+const DEFAULT_READOUT_FALLBACK = '—';
 const DEFAULT_TERMINAL = 'velocitty';
 const COLOR_ON = '#3fb950';
 const COLOR_OFF = '#e5484d';
@@ -37,6 +40,11 @@ class StackStatusApplet extends Applet.Applet {
         this._groups = [];
         this._columns = [];      // St.BoxLayout columns holding the groups
         this._timeoutId = 0;
+        this._readouts = [];     // parsed 'readouts' entries (applet-only polled text)
+        this._readoutLabels = {}; // readout id -> St.Label
+        this._readoutGroups = [];
+        this._readoutTimeouts = []; // per-readout GLib timeout ids
+        this._readoutsFirst = false; // 'readouts' key precedes 'services' in services.json
         this._terminal = DEFAULT_TERMINAL;
         this._pollSeconds = DEFAULT_POLL_SECONDS;
         this._configMtime = -1;  // mtime of the config we last built from
@@ -93,6 +101,7 @@ class StackStatusApplet extends Applet.Applet {
             GLib.source_remove(this._timeoutId);
             this._timeoutId = 0;
         }
+        this._stopReadoutPolls();
     }
 
     // --- config ----------------------------------------------------------------
@@ -116,6 +125,16 @@ class StackStatusApplet extends Applet.Applet {
             const cfg = JSON.parse(this._decodeBytes(contents));
             if (!cfg || !Array.isArray(cfg.services))
                 return null;
+            // Panel order follows the key order in services.json: if the
+            // top-level 'readouts' key precedes 'services', readout text
+            // is shown before the service dots (and vice versa).
+            const keys = Object.keys(cfg);
+            const ri = keys.indexOf('readouts');
+            const si = keys.indexOf('services');
+            if (ri >= 0 && si >= 0)
+                this._readoutsFirst = ri < si;
+            else if (ri >= 0)
+                this._readoutsFirst = true;
             if (typeof cfg.terminal === 'string' && cfg.terminal)
                 this._terminal = cfg.terminal;
             if (typeof cfg.poll_seconds === 'number' && cfg.poll_seconds > 0)
@@ -161,11 +180,93 @@ class StackStatusApplet extends Applet.Applet {
     _loadConfig() {
         const parsed = this._parseServices();
         this._services = (parsed === null) ? FALLBACK_SERVICES.slice() : parsed;
+        const readouts = this._parseReadouts();
+        // No fallback readouts: if the config is unusable there is nothing
+        // trustworthy to poll, and an empty parsed list is a valid state.
+        this._readouts = (readouts === null) ? [] : readouts;
         try {
             this._configMtime = this._configMtimeNow();
         } catch (e) {
             this._configMtime = -1;
         }
+    }
+
+    // Count capturing groups in a regex source, ignoring escaped parens
+    // and non-capturing constructs such as (?:...), (?=...), (?P<name>...).
+    _countCaptureGroups(source) {
+        let count = 0;
+        for (let i = 0; i < source.length; i++) {
+            if (source[i] === '\\')
+                i++; // skip the escaped character
+            else if (source[i] === '(' && source[i + 1] !== '?')
+                count++;
+        }
+        return count;
+    }
+
+    // A 'format' string must contain at least one {n} / {n:.Nf} placeholder
+    // referring to an existing capture group, with no stray braces left over.
+    _readoutFormatOk(format, ngroups) {
+        const re = /\{(\d+)(?::\.(\d+)f)?\}/g;
+        let found = false;
+        for (const m of format.matchAll(re)) {
+            found = true;
+            if (Number(m[1]) < 1 || Number(m[1]) > ngroups)
+                return false;
+        }
+        if (!found)
+            return false;
+        // Any brace left after removing valid placeholders is malformed.
+        return !format.replace(re, '').includes('{') &&
+            !format.replace(re, '').includes('}');
+    }
+
+    // Parse 'readouts' (top-level, separate from 'services'): applet-only
+    // polled text, no systemd unit. Returns null only if the config is
+    // unusable; an empty list is valid (e.g. all readouts disabled).
+    _parseReadouts() {
+        const cfg = this._readConfig();
+        if (!cfg)
+            return null;
+        const raw = Array.isArray(cfg.readouts) ? cfg.readouts : [];
+        const parsed = [];
+        for (const r of raw) {
+            if (!r || r.hidden === true || typeof r.id !== 'string' ||
+                !Array.isArray(r.exec) || r.exec.length === 0 ||
+                !r.exec.every(t => typeof t === 'string' && t) ||
+                typeof r.regex !== 'string' || !r.regex)
+                continue;
+            let ngroups;
+            try {
+                new RegExp(r.regex);
+                ngroups = this._countCaptureGroups(r.regex);
+            } catch (e) {
+                global.logError('stack-status: bad readout regex for ' + r.id + ': ' + e);
+                continue;
+            }
+            if (ngroups < 1)
+                continue;
+            if (typeof r.format !== 'undefined' &&
+                (typeof r.format !== 'string' || !this._readoutFormatOk(r.format, ngroups)))
+                continue;
+            parsed.push({
+                id: r.id,
+                label: (typeof r.label === 'string') ? r.label : '',
+                exec: r.exec.slice(),
+                regex: r.regex,
+                format: (typeof r.format === 'string' && r.format) ? r.format : null,
+                scale: (typeof r.scale === 'number' && r.scale > 0) ? r.scale : 1,
+                poll_seconds: (typeof r.poll_seconds === 'number' && r.poll_seconds > 0)
+                    ? r.poll_seconds : this._pollSeconds,
+                timeout_seconds: (typeof r.timeout_seconds === 'number' && r.timeout_seconds > 0)
+                    ? r.timeout_seconds : DEFAULT_READOUT_TIMEOUT_SECONDS,
+                fallback: (typeof r.fallback === 'string') ? r.fallback : DEFAULT_READOUT_FALLBACK,
+                _inFlight: false,
+            });
+            if (parsed.length >= MAX_READOUTS)
+                break;
+        }
+        return parsed;
     }
 
     // Rebuild widgets and both menus when services.json changed.
@@ -180,12 +281,14 @@ class StackStatusApplet extends Applet.Applet {
             return;
         this._configMtime = mtime; // accept even a bad parse: don't thrash
         const svcs = this._parseServices();
-        if (svcs === null) {
+        const readouts = this._parseReadouts();
+        if (svcs === null || readouts === null) {
             global.logError('stack-status: ignoring unusable ' + CONFIG_PATH +
                             ' on reload, keeping current services');
             return;
         }
         this._services = svcs;
+        this._readouts = readouts;
         this._buildWidgets(this._panelHeight);
         this._rebuildMainMenu();
         this._rebuildContextMenu();
@@ -219,13 +322,16 @@ class StackStatusApplet extends Applet.Applet {
 
     // --- widgets ---------------------------------------------------------------
     _buildWidgets(panelHeight) {
+        this._stopReadoutPolls();
         // Drop previous columns (and with them, the groups inside).
         for (const col of this._columns)
             this.actor.remove_child(col);
         this._columns = [];
         this._groups = [];
+        this._readoutGroups = [];
         this._dots = {};
         this._labels = {};
+        this._readoutLabels = {};
         // Keep last known states so a rebuild doesn't flash every dot red
         // before the next refresh.
         const prevState = this._state;
@@ -264,6 +370,27 @@ class StackStatusApplet extends Applet.Applet {
             group.add_child(label);
             this._groups.push(group);
         }
+        // Readouts: one plain text label each (label prefix + value), in
+        // the same font as service labels. Shown as fallback text until
+        // the first successful poll.
+        for (const r of this._readouts) {
+            const group = new St.BoxLayout({
+                vertical: false,
+                x_expand: true,
+                y_expand: true,
+                x_align: Clutter.ActorAlign.START,
+                y_align: Clutter.ActorAlign.CENTER,
+            });
+            group.set_style('spacing: 4px;');
+            const text = new St.Label({
+                text: this._readoutInitialText(r),
+                style: 'font-size: 11px; color: #dddddd;',
+                y_align: Clutter.ActorAlign.CENTER,
+            });
+            this._readoutLabels[r.id] = text;
+            group.add_child(text);
+            this._readoutGroups.push(group);
+        }
         this._state = prevState;
         this._built = true;
         // Force a full redistribution: the columns were just removed
@@ -271,6 +398,11 @@ class StackStatusApplet extends Applet.Applet {
         // without this, a config-reload rebuild left the actor empty.
         this._stacked = null;
         this._applyLayout(panelHeight);
+        this._startReadoutPolls();
+    }
+
+    _readoutInitialText(r) {
+        return r.label ? r.label + ' ' + r.fallback : r.fallback;
     }
 
     _setDotStyle(dot, on) {
@@ -290,19 +422,27 @@ class StackStatusApplet extends Applet.Applet {
         this.actor.set_vertical(false);
         this.actor.set_style('spacing: 8px;');
         const perColumn = this._stacked ? STACK_MAX_PER_COLUMN : 1;
-        for (let i = 0; i < this._groups.length; i += perColumn) {
-            const col = new St.BoxLayout({
-                vertical: true,
-                x_expand: true,
-                y_expand: true,
-                x_align: Clutter.ActorAlign.START,
-                y_align: Clutter.ActorAlign.CENTER,
-            });
-            col.set_style('spacing: 0px;');
-            for (const group of this._groups.slice(i, i + perColumn))
-                col.add_child(group);
-            this._columns.push(col);
-            this.actor.add_child(col);
+        // Readouts and services in the order their keys appear in
+        // services.json — each list chunked independently so a readout
+        // never shares a column with a service group.
+        const ordered = this._readoutsFirst
+            ? [this._readoutGroups, this._groups]
+            : [this._groups, this._readoutGroups];
+        for (const groups of ordered) {
+            for (let i = 0; i < groups.length; i += perColumn) {
+                const col = new St.BoxLayout({
+                    vertical: true,
+                    x_expand: true,
+                    y_expand: true,
+                    x_align: Clutter.ActorAlign.START,
+                    y_align: Clutter.ActorAlign.CENTER,
+                });
+                col.set_style('spacing: 0px;');
+                for (const group of groups.slice(i, i + perColumn))
+                    col.add_child(group);
+                this._columns.push(col);
+                this.actor.add_child(col);
+            }
         }
     }
 
@@ -319,6 +459,12 @@ class StackStatusApplet extends Applet.Applet {
             this._setDotStyle(this._dots[svc.unit], !!this._state[svc.unit]);
             this._labels[svc.unit].set_style(
                 'font-size: ' + (this._stacked ? '9px' : '11px') + '; color: #dddddd;');
+        }
+        for (const r of this._readouts) {
+            const label = this._readoutLabels[r.id];
+            if (label)
+                label.set_style('font-size: ' + (this._stacked ? '9px' : '11px') +
+                                '; color: #dddddd;');
         }
     }
 
@@ -341,13 +487,167 @@ class StackStatusApplet extends Applet.Applet {
 
     _refresh() {
         const parts = [];
+        const serviceParts = [];
         for (const svc of this._services) {
             const active = this._isActive(svc.unit);
             this._state[svc.unit] = active;
             this._setDotStyle(this._dots[svc.unit], active);
-            parts.push(svc.name + ': ' + (active ? 'active' : 'not active'));
+            serviceParts.push(svc.name + ': ' + (active ? 'active' : 'not active'));
         }
+        const readoutParts = [];
+        for (const r of this._readouts) {
+            const label = this._readoutLabels[r.id];
+            if (label)
+                readoutParts.push(label.get_text());
+        }
+        parts.push(...(this._readoutsFirst ? [...readoutParts, ...serviceParts]
+                                            : [...serviceParts, ...readoutParts]));
         this.set_applet_tooltip(parts.join('\n'));
+    }
+
+    // --- readouts --------------------------------------------------------------
+    // Each readout polls on its own GLib timer (its own poll_seconds) with
+    // an async Gio.Subprocess, so a hung/slow command can neither block the
+    // panel nor kill the service poll timer. timeout_seconds cancels the
+    // cancellable; the callback then shows the fallback text.
+    _stopReadoutPolls() {
+        for (const id of this._readoutTimeouts) {
+            try {
+                GLib.source_remove(id);
+            } catch (e) {
+                // Already gone (e.g. applet removed); keep stopping the rest.
+            }
+        }
+        this._readoutTimeouts = [];
+    }
+
+    _startReadoutPolls() {
+        this._stopReadoutPolls();
+        for (const r of this._readouts) {
+            const ms = Math.max(1, Math.round(r.poll_seconds * 1000));
+            const id = GLib.timeout_add(GLib.PRIORITY_DEFAULT, ms, () => {
+                try {
+                    this._refreshReadout(r);
+                } catch (e) {
+                    global.logError('stack-status: readout poll failed for ' + r.id + ': ' + e);
+                }
+                return GLib.SOURCE_CONTINUE;
+            });
+            this._readoutTimeouts.push(id);
+            try {
+                this._refreshReadout(r);
+            } catch (e) {
+                global.logError('stack-status: readout poll failed for ' + r.id + ': ' + e);
+            }
+        }
+    }
+
+    _setReadoutFallback(r) {
+        const label = this._readoutLabels[r.id];
+        if (label)
+            label.set_text(this._readoutInitialText(r));
+    }
+
+    _refreshReadout(r) {
+        if (r._inFlight || !this._readoutLabels[r.id])
+            return;
+        r._inFlight = true;
+        const cancellable = new Gio.Cancellable();
+        const timeoutId = GLib.timeout_add(
+            GLib.PRIORITY_DEFAULT, Math.max(1, Math.round(r.timeout_seconds * 1000)), () => {
+                try {
+                    cancellable.cancel();
+                } catch (e) {
+                    // Already finished; the callback below cleans up.
+                }
+                return GLib.SOURCE_REMOVE;
+            });
+        let proc;
+        try {
+            // Gio.Subprocess.new(argv, flags) — the property-bag form
+            // new Gio.Subprocess({argv, flags}) silently dropped the
+            // flags, so stdout came back null on every poll.
+            proc = Gio.Subprocess.new(r.exec,
+                Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_PIPE);
+        } catch (e) {
+            try { GLib.source_remove(timeoutId); } catch (_e) {}
+            r._inFlight = false;
+            global.logError('stack-status: readout ' + r.id + ' could not start: ' + e);
+            this._setReadoutFallback(r);
+            return;
+        }
+        proc.communicate_utf8_async(null, cancellable, (p, res) => {
+            try { GLib.source_remove(timeoutId); } catch (_e) {}
+            r._inFlight = false;
+            try {
+                const [ok, stdout] = p.communicate_utf8_finish(res);
+                if (!ok || !p.get_successful()) {
+                    this._setReadoutFallback(r);
+                    return;
+                }
+                const text = this._formatReadout(r, stdout);
+                if (text === null) {
+                    this._setReadoutFallback(r);
+                    return;
+                }
+                const label = this._readoutLabels[r.id];
+                if (label)
+                    label.set_text(text);
+            } catch (e) {
+                if (!cancellable.is_cancelled())
+                    global.logError('stack-status: readout ' + r.id + ' poll failed: ' + e);
+                // Timed out (cancelled) or the command failed; the poll
+                // timer itself is untouched and will retry on schedule.
+                this._setReadoutFallback(r);
+            }
+        });
+    }
+
+    // Extract from stdout with the configured regex. With 'format', each
+    // {n} / {n:.Nf} placeholder is filled from capture group n (1-based);
+    // numeric placeholders are divided by 'scale' first (MiB -> GB).
+    // Without 'format': the single group, or groups joined with ' / '.
+    // Returns null when there is no match / a bad group, so the caller
+    // can show the fallback instead of blanking the panel.
+    _formatReadout(r, stdout) {
+        let match;
+        try {
+            match = new RegExp(r.regex).exec(stdout);
+        } catch (e) {
+            return null;
+        }
+        if (!match)
+            return null;
+        const groups = match.slice(1);
+        let value;
+        if (r.format) {
+            try {
+                value = r.format.replace(/\{(\d+)(?::\.(\d+)f)?\}/g, (whole, n, dec) => {
+                    const g = groups[Number(n) - 1];
+                    if (g === undefined)
+                        throw new Error('capture group ' + n + ' missing');
+                    if (dec !== undefined) {
+                        const num = Number(g) / r.scale;
+                        if (!Number.isFinite(num))
+                            throw new Error('capture group ' + n + ' is not numeric');
+                        return num.toFixed(Number(dec));
+                    }
+                    return g;
+                });
+            } catch (e) {
+                return null;
+            }
+        } else if (groups.length === 1) {
+            value = groups[0];
+        } else if (groups.length > 1) {
+            value = groups.join(' / ');
+        } else {
+            value = match[0];
+        }
+        value = value.trim();
+        if (!value)
+            return null;
+        return r.label ? r.label + ' ' + value : value;
     }
 
     // --- actions -----------------------------------------------------------------

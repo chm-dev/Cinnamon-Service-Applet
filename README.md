@@ -222,6 +222,50 @@ horizontal. Left/right-click menus: one submenu per service
 (Start/Stop/Restart/Logs) plus **All services** (start/stop/restart all,
 logs, status, refresh, edit config).
 
+## Panel readouts (polled text, e.g. VRAM)
+
+A top-level `"readouts"` list in `services.json` shows small pieces of
+polled text — separate from services: no systemd unit, no start/stop, and
+they do not count toward the 6-service limit (max 6 readouts). Readouts
+and services are shown in the order their top-level keys appear in
+`services.json` (`"readouts"` before `"services"` puts VRAM first). Each readout runs an `exec` argv list (no shell) on
+its own `poll_seconds` interval, extracts a value with `regex`, and
+shows it. A command that hangs is cancelled after `timeout_seconds`
+(async `Gio.Subprocess`, so the panel never blocks), and a failed or
+non-matching poll shows `fallback` instead of blanking the panel.
+
+```json
+"readouts": [
+  {
+    "id": "vram",
+    "label": "VRAM",
+    "exec": ["nvidia-smi", "--query-gpu=memory.used,memory.total",
+             "--format=csv,noheader,nounits"],
+    "regex": "^\\s*(\\d+)\\s*,\\s*(\\d+)\\s*$",
+    "format": "{1:.1f}/{2:.1f} GB",
+    "scale": 1024,
+    "poll_seconds": 5,
+    "timeout_seconds": 3,
+    "hidden": false,
+    "fallback": "—"
+  }
+]
+```
+
+- `label`: prefix shown before the value (`VRAM 18.2/24.0 GB`).
+- `regex`: must have at least one capture group. Without `format`, the
+  single group is shown (or groups joined with ` / `).
+- `format` (optional): `{n}` fills capture group `n` verbatim; `{n:.Nf}`
+  formats it as a number with `N` decimals after dividing by `scale`
+  (default 1) — that is how MiB becomes GB above. A regex alone cannot
+  do unit conversion, hence `format`/`scale`.
+- Defaults: `poll_seconds` = top-level `poll_seconds`, `timeout_seconds`
+  = 3, `scale` = 1, `fallback` = `—`, `hidden` = false (shown unless
+  `"hidden": true`).
+- Edit via `edit-gui` (one tab per readout, `+ Add` → *Readout*), the
+  Raw JSON tab, or by hand; `validate`/`render` check the readouts too.
+  Config changes are picked up on the next poll like services.
+
 ## Autostart (opt-in, currently off)
 
 `autostart: true` + `render` adds `[Install]`; then:

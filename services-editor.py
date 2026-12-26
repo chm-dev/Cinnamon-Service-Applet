@@ -129,6 +129,9 @@ class Editor:
         self._dirty = False
         self._raw_dirty = False
         self._forms = []          # per-service widget dicts
+        self._readout_forms = []  # per-readout widget dicts
+        self._had_readouts = False  # config had a 'readouts' key (preserve on save)
+        self._key_order = []       # top-level key order from disk (applet follows it)
         self._general = {}        # terminal / poll widgets
         self._raw_tv = None
 
@@ -218,17 +221,22 @@ class Editor:
             sys.exit(1)
         self._dirty = False
         self._raw_dirty = False
+        self._had_readouts = isinstance(self.cfg.get("readouts"), list)
+        self._key_order = list(self.cfg.keys())
         self._rebuild_notebook()
         self._set_status(f"Loaded {stackctl.CONFIG_PATH} "
-                         f"({len(self.cfg.get('services', []))} service(s))")
+                          f"({len(self.cfg.get('services', []))} service(s))")
 
     def _rebuild_notebook(self):
         while self.notebook.get_n_pages():
             self.notebook.remove_page(0)
         self._forms = []
+        self._readout_forms = []
         self._build_general_tab()
         for svc in self.cfg.get("services", []):
             self._build_service_tab(svc)
+        for readout in self.cfg.get("readouts", []) if isinstance(self.cfg.get("readouts"), list) else []:
+            self._build_readout_tab(readout)
         self._build_raw_tab()
         self._build_add_chooser_tab()
         self._update_title()
@@ -264,6 +272,17 @@ class Editor:
         llama_hint.set_halign(Gtk.Align.START)
         llama_hint.add_css_class("dim-label")
         box.append(llama_hint)
+        readout_btn = Gtk.Button(label="Readout (polled text)")
+        readout_btn.set_halign(Gtk.Align.START)
+        readout_btn.set_tooltip_text(
+            "Applet-only text: run a command on a loop, extract a value "
+            "with a regex, show it in the panel. No systemd unit.")
+        readout_btn.connect("clicked", self.on_add_readout)
+        box.append(readout_btn)
+        readout_hint = Gtk.Label(label="command + regex + format (e.g. VRAM from nvidia-smi)")
+        readout_hint.set_halign(Gtk.Align.START)
+        readout_hint.add_css_class("dim-label")
+        box.append(readout_hint)
         self.notebook.append_page(box, Gtk.Label(label="+ Add"))
 
     def _update_title(self):
@@ -386,13 +405,6 @@ class Editor:
         grid.attach(Gtk.Label(), 0, row, 1, 1)
         grid.attach(f["autostart"], 1, row, 1, 1)
         row += 1
-        f["enabled"] = Gtk.CheckButton.new_with_label(
-            "Enabled (panel + start/stop all)")
-        f["enabled"].set_hexpand(True)
-        f["enabled"].set_active(svc.get("enabled", True))
-        grid.attach(Gtk.Label(), 0, row, 1, 1)
-        grid.attach(f["enabled"], 1, row, 1, 1)
-        row += 1
         f["hidden"] = Gtk.CheckButton.new_with_label(
             "Hidden (not shown in panel applet)")
         f["hidden"].set_hexpand(True)
@@ -429,6 +441,74 @@ class Editor:
             w.connect("notify::selected", self._mark_dirty)
         elif isinstance(w, Gtk.Entry) or isinstance(w, Gtk.SpinButton):
             w.connect("changed", self._mark_dirty)
+
+    # --------------------------------------------------------- readout tabs --
+    def _build_readout_tab(self, readout):
+        """Form for one applet-only readout: a command polled on its own
+        interval, a regex to extract the value, and an optional format
+        template ({n} / {n:.Nf}, divided by 'scale' for numeric specs)."""
+        grid = Gtk.Grid()
+        grid.set_hexpand(True)
+        grid.set_column_spacing(8)
+        grid.set_row_spacing(8)
+        grid.set_margin_top(12)
+        grid.set_margin_bottom(12)
+        grid.set_margin_start(12)
+        grid.set_margin_end(12)
+        row = 0
+
+        def put(lbl, widget):
+            nonlocal row
+            grid.attach(label(lbl), 0, row, 1, 1)
+            grid.attach(widget, 1, row, 1, 1)
+            row += 1
+            return widget
+
+        f = {}
+        f["id"] = put("id:", entry("vram", readout.get("id", "")))
+        f["label"] = put("label (prefix):", entry("VRAM", readout.get("label", "")))
+        exec_view, f["exec"] = placeholder_textview(
+            "nvidia-smi\n--query-gpu=memory.used,memory.total\n--format=csv,noheader,nounits",
+            min_height=72)
+        put("exec (one token per line):", exec_view)
+        tv_set(f["exec"], "\n".join(readout.get("exec", [])))
+        f["regex"] = put("regex (capture groups):",
+                         entry(r"^(\d+), (\d+)$", readout.get("regex", "")))
+        f["format"] = put("format (optional, {n} / {n:.Nf}):",
+                          entry("{1:.1f}/{2:.1f} GB", readout.get("format", "")))
+        f["scale"] = put("scale (numeric specs only):",
+                         spin_float(0.001, 1000000, float(readout.get("scale", 1)), 0.05))
+        f["poll"] = put("poll (s):", spin(1, 3600, int(readout.get(
+            "poll_seconds", self.cfg.get("poll_seconds", 5)))))
+        f["timeout"] = put("timeout (s):", spin(1, 3600, int(readout.get("timeout_seconds", 3))))
+        f["fallback"] = put("fallback text:", entry("—", readout.get("fallback", "—")))
+        f["hidden"] = Gtk.CheckButton.new_with_label("Hidden (not shown in panel applet)")
+        f["hidden"].set_hexpand(True)
+        f["hidden"].set_active(bool(readout.get("hidden", False)))
+        grid.attach(Gtk.Label(), 0, row, 1, 1)
+        grid.attach(f["hidden"], 1, row, 1, 1)
+        row += 1
+        hint = Gtk.Label(label="No systemd unit: the applet runs 'exec' directly, "
+                               "cancels it after the timeout, and shows the "
+                               "fallback text when there is no match.")
+        hint.set_halign(Gtk.Align.START)
+        hint.set_wrap(True)
+        hint.add_css_class("dim-label")
+        grid.attach(Gtk.Label(), 0, row, 1, 1)
+        grid.attach(hint, 1, row, 1, 1)
+        row += 1
+        remove_btn = Gtk.Button(label="Remove this readout")
+        remove_btn.set_halign(Gtk.Align.START)
+        remove_btn.connect("clicked", self._on_remove_readout, f)
+        grid.attach(Gtk.Label(), 0, row, 1, 1)
+        grid.attach(remove_btn, 1, row, 1, 1)
+        for w in f.values():
+            self._watch_widget(w)
+        tab_label = Gtk.Label(label=readout.get("label") or readout.get("id") or "?")
+        self.notebook.append_page(self._scrollable(grid), tab_label)
+        f["tab_label"] = tab_label
+        f["_readout"] = readout
+        self._readout_forms.append(f)
 
     def _build_llama_params(self, put, put_wide, svc):
         """Form for a 'llama-server' service's parameter block. Values
@@ -497,7 +577,19 @@ class Editor:
         self._dirty = True
         self._rebuild_notebook()
         self._set_status(f"Removed {sid} (not saved yet — "
-                         "Save to apply, Reload to undo)", error=True)
+                          "Save to apply, Reload to undo)", error=True)
+
+    def _on_remove_readout(self, _btn, form):
+        if not self._collect_before_rebuild():
+            return
+        rid = form["_readout"].get("id")
+        if isinstance(self.cfg.get("readouts"), list):
+            self.cfg["readouts"] = [r for r in self.cfg["readouts"]
+                                    if r.get("id") != rid]
+        self._dirty = True
+        self._rebuild_notebook()
+        self._set_status(f"Removed readout {rid} (not saved yet — "
+                          "Save to apply, Reload to undo)", error=True)
 
     # ------------------------------------------------------------ Raw JSON --
     def _build_raw_tab(self):
@@ -562,6 +654,45 @@ class Editor:
         self.notebook.set_current_page(len(self.cfg["services"]))  # General=0, then services
         self._set_status(f"Added {sid} (not saved yet)")
 
+    def on_add_readout(self, _btn):
+        readouts = self.cfg.get("readouts") if isinstance(self.cfg.get("readouts"), list) else []
+        if len(readouts) >= stackctl.MAX_READOUTS:
+            self._set_status(f"Maximum of {stackctl.MAX_READOUTS} readouts reached", error=True)
+            return
+        if not self._collect_before_rebuild():
+            return
+        taken = {r.get("id") for r in self.cfg.get("readouts", [])}
+        base, n = "vram", 2
+        rid = base
+        while rid in taken:
+            rid = f"{base}-{n}"
+            n += 1
+        # VRAM preset: the headline use case. Other readouts only need
+        # exec + regex; format/scale are optional refinements.
+        self.cfg.setdefault("readouts", []).append({
+            "id": rid, "label": "VRAM",
+            "exec": ["nvidia-smi", "--query-gpu=memory.used,memory.total",
+                     "--format=csv,noheader,nounits"],
+            "regex": r"^\s*(\d+)\s*,\s*(\d+)\s*$",
+            "format": "{1:.1f}/{2:.1f} GB",
+            "scale": 1024,
+            "poll_seconds": 5, "timeout_seconds": 3,
+            "hidden": False, "fallback": "—",
+        })
+        self._had_readouts = True
+        if "readouts" not in self._key_order:
+            # First readout ever: place it before 'services' so the new
+            # readout shows first, matching the VRAM-first layout.
+            self._key_order.insert(
+                self._key_order.index("services") if "services" in self._key_order
+                else len(self._key_order), "readouts")
+        self._dirty = True
+        self._rebuild_notebook()
+        # General=0, then services, then readouts: land on the new readout.
+        self.notebook.set_current_page(
+            1 + len(self.cfg.get("services", [])) + len(self.cfg["readouts"]) - 1)
+        self._set_status(f"Added readout {rid} (not saved yet)")
+
     def on_reload(self, _btn):
         self.reload_from_disk()
         self._set_status("Reloaded from disk — edits discarded")
@@ -586,9 +717,14 @@ class Editor:
                 "restart": RESTART_CHOICES[f["restart"].get_selected()],
                 "restart_sec": f["restart_sec"].get_value_as_int(),
                 "autostart": f["autostart"].get_active(),
-                "enabled": f["enabled"].get_active(),
                 "hidden": f["hidden"].get_active(),
             }
+            # 'enabled' is deliberately not a form control: Hidden is the
+            # panel-visibility toggle, while 'enabled' (unit rendering /
+            # start-stop-all) is carried through untouched so Save can
+            # never silently re-enable or disable a service.
+            if "enabled" in f["_svc"]:
+                svc["enabled"] = f["_svc"]["enabled"]
             if "params" in f:
                 svc["type"] = "llama-server"
                 pf = f["params"]
@@ -636,6 +772,42 @@ class Editor:
                 svc["health_url"] = url
                 svc["health_timeout"] = f["health_timeout"].get_value_as_int()
             cfg["services"].append(svc)
+        readouts = []
+        for f in self._readout_forms:
+            r = {
+                "id": f["id"].get_text().strip(),
+                "exec": [ln.strip() for ln in tv_text(f["exec"]).splitlines() if ln.strip()],
+                "regex": f["regex"].get_text().strip(),
+                "scale": f["scale"].get_value(),
+                "poll_seconds": f["poll"].get_value_as_int(),
+                "timeout_seconds": f["timeout"].get_value_as_int(),
+                "hidden": f["hidden"].get_active(),
+                "fallback": f["fallback"].get_text(),
+            }
+            if f["label"].get_text().strip():
+                r["label"] = f["label"].get_text().strip()
+            if f["format"].get_text().strip():
+                r["format"] = f["format"].get_text().strip()
+            readouts.append(r)
+        # Preserve a 'readouts' key that was there (or that the user just
+        # created via + Add) even when every readout was removed; configs
+        # that never had one stay without the key.
+        if self._had_readouts or readouts:
+            cfg["readouts"] = readouts
+        # Re-emit the top-level keys in the order they had on disk: the
+        # applet shows readouts/services in that order, so rebuilding
+        # the dict with 'services' first would silently move readouts
+        # to the end on every Save. New keys go after the known ones.
+        ordered = {}
+        for key in self._key_order:
+            if key in cfg:
+                ordered[key] = cfg.pop(key)
+        for key in ("version", "terminal", "poll_seconds", "readouts", "services"):
+            if key in cfg:
+                ordered[key] = cfg.pop(key)
+        ordered.update(cfg)  # any other top-level keys, still preserved
+        cfg = ordered
+        self._key_order = list(cfg.keys())
         self.cfg = cfg
         return None
 

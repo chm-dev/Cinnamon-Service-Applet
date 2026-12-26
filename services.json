@@ -2,6 +2,23 @@
   "version": 1,
   "terminal": "velocitty",
   "poll_seconds": 5,
+  "readouts": [
+    {
+      "id": "vram",
+      "exec": [
+        "nvidia-smi",
+        "--query-gpu=memory.used,memory.total",
+        "--format=csv,noheader,nounits"
+      ],
+      "regex": "^\\s*(\\d+)\\s*,\\s*(\\d+)\\s*$",
+      "scale": 1024.0,
+      "poll_seconds": 5,
+      "timeout_seconds": 3,
+      "hidden": false,
+      "fallback": "—",
+      "format": "{1:.1f}/{2:.1f}GB"
+    }
+  ],
   "services": [
     {
       "id": "llama-glimmer",
@@ -14,6 +31,7 @@
       "restart": "on-failure",
       "restart_sec": 5,
       "autostart": false,
+      "hidden": true,
       "enabled": false,
       "type": "llama-server",
       "llama": {
@@ -39,7 +57,7 @@
         "jinja": true,
         "temp": 1.0,
         "top_p": 0.95,
-        "top_k": 64,
+        "top_k": 72,
         "alias": "muse-glimmer-1.5-30b",
         "extra_args": []
       },
@@ -59,6 +77,7 @@
       "restart": "on-failure",
       "restart_sec": 5,
       "autostart": false,
+      "hidden": false,
       "enabled": true,
       "exec": [
         "/home/chm/.nvm/versions/node/v27.0.0-alpha.0.5.0/bin/dsh",
@@ -83,6 +102,7 @@
       "restart": "on-failure",
       "restart_sec": 5,
       "autostart": false,
+      "hidden": false,
       "enabled": true,
       "exec": [
         "/home/chm/Build/glimmer-turbo/run.sh",
@@ -91,8 +111,7 @@
         "--no-mmproj-offload"
       ],
       "health_url": "http://127.0.0.1:8080",
-      "health_timeout": 60,
-      "hidden": false
+      "health_timeout": 60
     }
   ]
 }

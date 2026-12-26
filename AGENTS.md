@@ -40,6 +40,17 @@ project or changing `desktop/*.desktop`.
   rendered, still startable; no dot or menu entry in the applet.
 - `autostart` (default false): adds `[Install]`; only then does
   `enable`/`disable` do anything. Max 6 services.
+- `readouts` (top-level, separate from `services`): applet-only polled
+  text, no unit and not counted toward the 6-service cap (max 6). Each
+  has `exec` (argv list, no shell), `regex` with capture groups, optional
+  `format` (`{n}` / `{n:.Nf}`) + `scale` (numeric specs only, e.g.
+  MiB→GB), its own `poll_seconds` and `timeout_seconds`, `hidden`
+  (default false; true hides it from the panel), `fallback`.
+  Validated by `stackctl.validate`; shown in the order their top-level
+  key appears in `services.json`, one tab per readout in the GUI editor.
+  Applet polls each async
+  via `Gio.Subprocess` (cancel on timeout) — never sync, or a hung
+  command freezes the panel.
 
 ## Commands
 
@@ -76,6 +87,9 @@ After an edit: `services.json` → `render`; `applet/*` → `cinnamon --replace`
    - The poll timeout callback must be try/catch-wrapped and always return
      `GLib.SOURCE_CONTINUE`; an exception kills the timer and the dots
      stick.
+   - Readout timers are per-readout; `_buildWidgets()` must stop them
+     (`_stopReadoutPolls()`) before rebuilding, and `onAppletRemoved()`
+     must stop them too, or reloads stack duplicate polls.
    - `_buildWidgets()` must reset `this._stacked = null` before
      `_applyLayout()`, or config-reload rebuilds leave the actor empty.
    - `St.BoxLayout` GIR here lacks `add(params)`/`pack_start`: use actor
