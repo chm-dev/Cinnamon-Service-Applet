@@ -1,0 +1,503 @@
+#!/usr/bin/env python3
+"""Visual editor for services.json.
+
+Tabs: General | one tab per service | Raw JSON | + Add service.
+Each service tab is a form; exec/env are plain text (one token / one
+KEY=VALUE per line) with placeholders. Nothing touches disk until Save
+(then `manage-stack.sh render` regenerates the systemd units). Reload
+discards all edits. The Raw JSON tab is an alternative source of truth:
+if it was edited, Save parses and validates it instead of the forms.
+
+Usage:  ./manage-stack.sh edit-gui     (or run this file directly)
+"""
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import stackctl  # noqa: E402  (load/save/validate live in one place)
+
+import gi  # noqa: E402
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Gdk", "4.0")
+from gi.repository import Gdk, Gio, GLib, Gtk  # noqa: E402
+
+try:
+    gi.require_version("GtkSource", "4")
+    from gi.repository import GtkSource as Source
+except Exception:  # pragma: no cover - fallback if GtkSource is absent
+    Source = None
+
+try:
+    gi.require_version("Adw", "1")
+    from gi.repository import Adw
+except Exception:  # pragma: no cover - fall back to plain Gtk chrome
+    Adw = None
+
+RESTART_CHOICES = ["no", "on-success", "on-failure", "on-abort", "on-watchdog", "always"]
+
+
+# ------------------------------------------------------------ placeholders --
+def placeholder_textview(placeholder, min_height=64):
+    """A ScrolledWindow+TextView with a dim ghost placeholder when empty."""
+    tv = Gtk.TextView()
+    tv.add_css_class("textarea")
+    tv.set_monospace(True)
+    tv.set_wrap_mode(Gtk.WrapMode.NONE)
+    tv.set_top_margin(6)
+    tv.set_bottom_margin(6)
+    tv.set_left_margin(6)
+    tv.set_right_margin(6)
+    scroll = Gtk.ScrolledWindow()
+    scroll.set_hexpand(True)
+    scroll.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
+    scroll.set_min_content_height(min_height)
+    scroll.set_child(tv)
+    ghost = Gtk.Label(label=placeholder)
+    ghost.set_margin_top(6)
+    ghost.set_margin_start(6)
+    ghost.set_halign(Gtk.Align.START)
+    ghost.set_valign(Gtk.Align.START)
+    ghost.add_css_class("dim-label")
+    ghost.set_visible(True)
+    overlay = Gtk.Overlay()
+    overlay.set_hexpand(True)
+    overlay.set_child(scroll)
+    overlay.add_overlay(ghost)
+    tv.get_buffer().connect("changed", lambda *_: ghost.set_visible(tv.get_buffer().get_text(
+        tv.get_buffer().get_start_iter(), tv.get_buffer().get_end_iter(), False) == ""))
+    return overlay, tv
+
+
+def entry(placeholder="", text=""):
+    e = Gtk.Entry()
+    e.set_hexpand(True)
+    e.set_placeholder_text(placeholder)
+    e.set_text(text)
+    return e
+
+
+def spin(min_v, max_v, value, step=1):
+    s = Gtk.SpinButton()
+    s.set_hexpand(True)
+    s.set_range(min_v, max_v)
+    s.set_increments(step, step * 10)
+    s.set_value(value)
+    return s
+
+
+def label(text):
+    l = Gtk.Label(label=text)
+    l.set_halign(Gtk.Align.END)
+    l.set_valign(Gtk.Align.CENTER)
+    return l
+
+
+def tv_text(tv):
+    buf = tv.get_buffer()
+    return buf.get_text(buf.get_start_iter(), buf.get_end_iter(), False)
+
+
+def tv_set(tv, text):
+    tv.get_buffer().set_text(text)
+
+
+# ------------------------------------------------------------------- editor --
+class Editor:
+    def __init__(self, app):
+        self.app = app
+        self.cfg = None
+        self._dirty = False
+        self._raw_dirty = False
+        self._forms = []          # per-service widget dicts
+        self._general = {}        # terminal / poll widgets
+        self._raw_tv = None
+
+        # Text areas (exec / env / Raw JSON) use the same themed
+        # background + border as Gtk.Entry inputs.
+        css = Gtk.CssProvider()
+        css.load_from_string("""
+            textview.textarea {
+                background-color: @entry_background_color;
+                border: 1px solid @border_color;
+                border-radius: 6px;
+            }
+        """)
+        Gtk.StyleContext.add_provider_for_display(
+            Gdk.Display.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+
+        # Adw window/header follow the system light/dark theme; plain Gtk
+        # is only a fallback if libadwaita is missing.
+        self.window = (Adw.ApplicationWindow(application=app) if Adw
+                       else Gtk.ApplicationWindow(application=app))
+        self.window.set_title("Services Editor")
+        self.window.set_default_size(800, 640)
+
+        header = Adw.HeaderBar() if Adw else Gtk.HeaderBar()
+        header.set_title_widget(Gtk.Label(label="Services Editor"))
+        save_btn = Gtk.Button()
+        save_btn.set_icon_name("document-save")
+        save_btn.set_tooltip_text("Save and regenerate units (Ctrl+S)")
+        save_btn.connect("clicked", self.on_save)
+        reload_btn = Gtk.Button()
+        reload_btn.set_icon_name("view-refresh")
+        reload_btn.set_tooltip_text("Discard edits and reload from disk")
+        reload_btn.connect("clicked", self.on_reload)
+        header.pack_end(save_btn)
+        header.pack_end(reload_btn)
+        if Adw:
+            # Adw.ApplicationWindow forbids set_titlebar(); the header bar
+            # is a regular first child of the content box instead.
+            self._header = header
+        else:
+            self.window.set_titlebar(header)
+
+        self.notebook = Gtk.Notebook()
+        self.notebook.set_tab_pos(Gtk.PositionType.TOP)
+
+        self.status = Gtk.Label()
+        self.status.set_halign(Gtk.Align.START)
+        self.status.set_wrap(True)
+        self.status.set_selectable(True)
+        self.status.set_margin_start(8)
+        self.status.set_margin_end(8)
+        self.status.set_margin_top(4)
+        self.status.set_margin_bottom(4)
+
+        vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        if Adw:
+            vbox.append(self._header)
+        vbox.append(self.notebook)
+        vbox.append(self.status)
+        if Adw:
+            self.window.set_content(vbox)
+        else:
+            self.window.set_child(vbox)
+
+        key = Gtk.EventControllerKey()
+        key.connect("key-pressed", self._on_key)
+        self.window.add_controller(key)
+
+        self.reload_from_disk()
+        self.window.present()
+
+    # ------------------------------------------------------------ loading --
+    def reload_from_disk(self):
+        try:
+            self.cfg = stackctl.load_config()
+        except stackctl.ConfigError as e:
+            print(f"services-editor: {e}", file=sys.stderr)
+            sys.exit(1)
+        self._dirty = False
+        self._raw_dirty = False
+        self._rebuild_notebook()
+        self._set_status(f"Loaded {stackctl.CONFIG_PATH} "
+                         f"({len(self.cfg.get('services', []))} service(s))")
+
+    def _rebuild_notebook(self):
+        while self.notebook.get_n_pages():
+            self.notebook.remove_page(0)
+        self._forms = []
+        self._build_general_tab()
+        for svc in self.cfg.get("services", []):
+            self._build_service_tab(svc)
+        self._build_raw_tab()
+        add_btn = Gtk.Button(label="+ Add service")
+        add_btn.set_focus_on_click(False)
+        add_btn.connect("clicked", self.on_add_service)
+        self.notebook.append_page(Gtk.Label(label=""), add_btn)
+        self._update_title()
+
+    def _update_title(self):
+        self.window.set_title(("*" if self._dirty else "") + "Services Editor")
+
+    def _set_status(self, text, error=False):
+        self.status.set_text(text)
+        self.status.remove_css_class("dim-label")
+        if not error:
+            self.status.add_css_class("dim-label")
+
+    def _mark_dirty(self, *_args):
+        self._dirty = True
+        self._update_title()
+
+    # ------------------------------------------------------------ General --
+    def _build_general_tab(self):
+        grid = Gtk.Grid()
+        grid.set_hexpand(True)
+        grid.set_column_spacing(8)
+        grid.set_row_spacing(8)
+        grid.set_margin_top(12)
+        grid.set_margin_bottom(12)
+        grid.set_margin_start(12)
+        grid.set_margin_end(12)
+        term = entry("velocitty", str(self.cfg.get("terminal", "velocicity")))
+        poll = spin(1, 60, int(self.cfg.get("poll_seconds", 5)))
+        self._general = {"terminal": term, "poll": poll}
+        for w in (term, poll):
+            w.connect("changed", self._mark_dirty)
+        grid.attach(label("Terminal:"), 0, 0, 1, 1)
+        grid.attach(term, 1, 0, 1, 1)
+        hint = Gtk.Label(label="Terminal used by the panel applet for logs / edit. "
+                               "Leave empty to keep the current value.")
+        hint.set_halign(Gtk.Align.START)
+        hint.add_css_class("dim-label")
+        grid.attach(hint, 1, 1, 1, 1)
+        grid.attach(label("Applet poll (s):"), 0, 2, 1, 1)
+        grid.attach(poll, 1, 2, 1, 1)
+        version = Gtk.Label(label=str(self.cfg.get("version", 1)))
+        version.set_halign(Gtk.Align.START)
+        version.add_css_class("dim-label")
+        grid.attach(label("Config version:"), 0, 3, 1, 1)
+        grid.attach(version, 1, 3, 1, 1)
+        self.notebook.append_page(grid, Gtk.Label(label="General"))
+
+    # ------------------------------------------------------- service tabs --
+    def _build_service_tab(self, svc):
+        grid = Gtk.Grid()
+        grid.set_hexpand(True)
+        grid.set_column_spacing(8)
+        grid.set_row_spacing(8)
+        grid.set_margin_top(12)
+        grid.set_margin_bottom(12)
+        grid.set_margin_start(12)
+        grid.set_margin_end(12)
+
+        row = 0
+
+        def put(lbl, widget, wide=False):
+            nonlocal row
+            grid.attach(label(lbl), 0, row, 1, 1)
+            grid.attach(widget, 1, row, 1, 1)
+            row += 1
+            return widget
+
+        def put_wide(lbl, widget):
+            nonlocal row
+            grid.attach(label(lbl), 0, row, 1, 1)
+            grid.attach(widget, 1, row, 1, 1)
+            row += 1
+            return widget
+
+        f = {}
+        f["id"] = put("id:", entry("my-service", svc.get("id", "")))
+        f["label"] = put("label (panel):", entry("ABC", svc.get("label", "")))
+        f["name"] = put("name:", entry("My Service", svc.get("name", "")))
+        f["description"] = put("description:", entry("Optional description",
+                                                     svc.get("description", "")))
+        exec_view, f["exec"] = placeholder_textview(
+            "/usr/bin/env\nbash\n/path/to/script.sh", min_height=72)
+        put_wide("exec (one token per line):", exec_view)
+        tv_set(f["exec"], "\n".join(svc.get("exec", [])))
+        env_view, f["env"] = placeholder_textview("PORT=8080\nCTX=262144",
+                                                  min_height=72)
+        put_wide("env (one KEY=VALUE per line):", env_view)
+        tv_set(f["env"], "\n".join(f"{k}={v}" for k, v in svc.get("env", {}).items()))
+        f["working_dir"] = put("working dir:", entry("/home/chm",
+                                                     svc.get("working_dir", "")))
+        f["after"] = put("after:", entry("network.target", svc.get("after", "network.target")))
+        restart_dd = Gtk.DropDown.new_from_strings(RESTART_CHOICES)
+        restart_dd.set_hexpand(True)
+        restart_dd.set_selected(RESTART_CHOICES.index(svc.get("restart", "on-failure"))
+                                if svc.get("restart", "on-failure") in RESTART_CHOICES else 2)
+        f["restart"] = put("restart:", restart_dd)
+        f["restart_sec"] = put("restart sec:", spin(0, 3600, int(svc.get("restart_sec", 5))))
+        f["health_url"] = put("health URL:", entry("http://127.0.0.1:9000/",
+                                                   svc.get("health_url", "")))
+        f["health_timeout"] = put("health timeout (s):",
+                                  spin(1, 3600, int(svc.get("health_timeout", 60))))
+        f["autostart"] = Gtk.CheckButton.new_with_label(
+            "Start at login (autostart)")
+        f["autostart"].set_hexpand(True)
+        f["autostart"].set_active(bool(svc.get("autostart", False)))
+        grid.attach(Gtk.Label(), 0, row, 1, 1)
+        grid.attach(f["autostart"], 1, row, 1, 1)
+        row += 1
+        f["enabled"] = Gtk.CheckButton.new_with_label(
+            "Enabled (panel + start/stop all)")
+        f["enabled"].set_hexpand(True)
+        f["enabled"].set_active(svc.get("enabled", True))
+        grid.attach(Gtk.Label(), 0, row, 1, 1)
+        grid.attach(f["enabled"], 1, row, 1, 1)
+        row += 1
+
+        remove_btn = Gtk.Button(label="Remove this service")
+        remove_btn.set_halign(Gtk.Align.START)
+        remove_btn.connect("clicked", self._on_remove_service, f)
+        grid.attach(Gtk.Label(), 0, row, 1, 1)
+        grid.attach(remove_btn, 1, row, 1, 1)
+
+        for w in f.values():
+            if isinstance(w, Gtk.TextView):
+                w.get_buffer().connect("changed", self._mark_dirty)
+            elif isinstance(w, Gtk.CheckButton):
+                w.connect("notify::active", self._mark_dirty)
+            elif isinstance(w, Gtk.DropDown):
+                w.connect("notify::selected", self._mark_dirty)
+            elif isinstance(w, Gtk.Entry) or isinstance(w, Gtk.SpinButton):
+                w.connect("changed", self._mark_dirty)
+
+        tab_label = Gtk.Label(label=svc.get("label") or svc.get("id") or "?")
+        self.notebook.append_page(grid, tab_label)
+        f["tab_label"] = tab_label
+        f["_svc"] = svc
+        self._forms.append(f)
+
+    def _on_remove_service(self, _btn, form):
+        svc = form["_svc"]
+        self.cfg["services"] = [s for s in self.cfg["services"] if s is not svc]
+        self._dirty = True
+        self._rebuild_notebook()
+        self._set_status(f"Removed {svc.get('id', '?')} (not saved yet — "
+                         "Save to apply, Reload to undo)", error=True)
+
+    # ------------------------------------------------------------ Raw JSON --
+    def _build_raw_tab(self):
+        if Source is not None:
+            manager = Source.LanguageManager.new()
+            lang = manager.get_language("json")
+            buffer = Source.Buffer()
+            if lang:
+                buffer.set_language(lang)
+            buffer.set_highlight_syntax(True)
+            tv = Source.View(buffer=buffer)
+            tv.set_monospace(True)
+        else:
+            tv = Gtk.TextView()
+            tv.set_monospace(True)
+            buffer = tv.get_buffer()
+        tv.add_css_class("textarea")
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
+        scroll.set_child(tv)
+        tv_set(tv, json.dumps(self.cfg, indent=2, ensure_ascii=False))
+        buffer.connect("changed", lambda *_: (setattr(self, "_raw_dirty", True),
+                                             self._mark_dirty()))
+        self._raw_tv = tv
+        self.notebook.append_page(scroll, Gtk.Label(label="Raw JSON"))
+
+    # -------------------------------------------------------------- actions --
+    def on_add_service(self, _btn):
+        if len(self.cfg.get("services", [])) >= stackctl.MAX_SERVICES:
+            self._set_status(f"Maximum of {stackctl.MAX_SERVICES} services reached", error=True)
+            return
+        taken = {s.get("id") for s in self.cfg["services"]}
+        base, n = "new-service", 2
+        sid = base
+        while sid in taken:
+            sid = f"{base}-{n}"
+            n += 1
+        self.cfg["services"].append({
+            "id": sid, "label": "NEW", "name": "New Service",
+            "description": "", "exec": ["/bin/true"],
+            "working_dir": str(Path.home()), "env": {},
+            "after": "network.target", "restart": "on-failure",
+            "restart_sec": 5, "autostart": False, "enabled": True,
+        })
+        self._dirty = True
+        self._rebuild_notebook()
+        self.notebook.set_current_page(len(self.cfg["services"]))  # General=0, then services
+        self._set_status(f"Added {sid} (not saved yet)")
+
+    def on_reload(self, _btn):
+        self.reload_from_disk()
+        self._set_status("Reloaded from disk — edits discarded")
+
+    def _collect_forms(self):
+        """Read form widgets back into self.cfg; return error string or None."""
+        cfg = {
+            "version": int(self.cfg.get("version", 1)),
+            "terminal": self._general["terminal"].get_text().strip() or "velocicity",
+            "poll_seconds": self._general["poll"].get_value_as_int(),
+            "services": [],
+        }
+        for f in self._forms:
+            svc = {
+                "id": f["id"].get_text().strip(),
+                "label": f["label"].get_text().strip(),
+                "name": f["name"].get_text().strip(),
+                "description": f["description"].get_text().strip(),
+                "exec": [ln.strip() for ln in tv_text(f["exec"]).splitlines()
+                         if ln.strip()],
+                "working_dir": f["working_dir"].get_text().strip() or str(Path.home()),
+                "env": {},
+                "after": f["after"].get_text().strip() or "network.target",
+                "restart": RESTART_CHOICES[f["restart"].get_selected()],
+                "restart_sec": f["restart_sec"].get_value_as_int(),
+                "autostart": f["autostart"].get_active(),
+                "enabled": f["enabled"].get_active(),
+            }
+            for ln in tv_text(f["env"]).splitlines():
+                ln = ln.strip()
+                if not ln:
+                    continue
+                if "=" not in ln:
+                    return f"env line without '=': {ln!r}"
+                k, v = ln.split("=", 1)
+                svc["env"][k.strip()] = v.strip()
+            url = f["health_url"].get_text().strip()
+            if url:
+                svc["health_url"] = url
+                svc["health_timeout"] = f["health_timeout"].get_value_as_int()
+            cfg["services"].append(svc)
+        self.cfg = cfg
+        return None
+
+    def on_save(self, _btn=None):
+        if self._raw_dirty:
+            try:
+                parsed = json.loads(tv_text(self._raw_tv))
+            except json.JSONDecodeError as e:
+                self._set_status(f"Raw JSON is invalid: {e}", error=True)
+                return
+            if not isinstance(parsed, dict) or not isinstance(parsed.get("services"), list):
+                self._set_status("Raw JSON must be an object with a 'services' list", error=True)
+                return
+            self.cfg = parsed
+        else:
+            err = self._collect_forms()
+            if err:
+                self._set_status(err, error=True)
+                return
+        problems = stackctl.validate(self.cfg)
+        if problems:
+            self._set_status("Not saved — validation failed:\n" + "\n".join(problems),
+                             error=True)
+            return
+        stackctl.save_config(self.cfg)
+        result = subprocess.run(
+            [str(Path(__file__).resolve().parent / "manage-stack.sh"), "render"],
+            capture_output=True, text=True)
+        self._dirty = False
+        self._raw_dirty = False
+        self._update_title()
+        if result.returncode == 0:
+            self._set_status("Saved ✓ — units regenerated" +
+                             (("\n" + result.stdout.strip()) if result.stdout.strip() else ""))
+            self._rebuild_notebook()
+        else:
+            self._set_status("Saved, but render failed:\n" + (result.stdout + result.stderr).strip(),
+                             error=True)
+            self._rebuild_notebook()
+
+    def _on_key(self, _controller, keyval, _keycode):
+        if (keyval == Gdk.KEY_s and
+                _controller.get_modifier_state() & Gdk.ModifierType.CONTROL_MASK):
+            self.on_save()
+            return True
+        return False
+
+
+def main():
+    app_cls = Adw.Application if Adw else Gtk.Application
+    app = app_cls.new("chm.services-editor", Gio.ApplicationFlags.FLAGS_NONE)
+    # Keep a reference: without one, the Editor is garbage-collected as
+    # soon as activate() returns and the window closes immediately.
+    app.connect("activate", lambda a: setattr(a, "_editor", Editor(a)))
+    return app.run(sys.argv)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

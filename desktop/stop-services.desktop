@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Stop Services
+Comment=Stop all enabled services from services.json (systemd user services)
+Exec=@DAEMON_DIR@/manage-stack.sh stop
+Terminal=false
+Icon=media-playback-stop
+Categories=Utility;
+StartupNotify=false

@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Edit Services Config
+Comment=Edit services.json in your editor, then regenerate the systemd units
+Exec=@DAEMON_DIR@/manage-stack.sh edit
+Terminal=true
+Icon=preferences-system
+Categories=Utility;
+StartupNotify=false

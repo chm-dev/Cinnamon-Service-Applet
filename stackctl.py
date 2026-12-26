@@ -29,6 +29,7 @@ Usage:
   manage-stack.sh unset <id> KEY          remove env var, re-render, restart if active
   manage-stack.sh enable|disable [id ...] enable autostart services
   manage-stack.sh edit                    edit services.json, then render
+  manage-stack.sh edit-gui                visual editor (GTK4 tabs per service + Raw JSON)
   manage-stack.sh is-active <id>
 """
 import json
@@ -203,24 +204,53 @@ def _is_generated(path):
 
 
 def render(check=False):
+    """Generate unit files into <repo>/units/ and symlink them into
+    ~/.config/systemd/user/. The repo is the single source of truth:
+    never hand-edit either copy — edit services.json and re-render.
+    Hand-written units (no generated marker, not a repo symlink) are
+    never touched."""
     cfg = require_valid(load_config())
     desired = {unit_name(s["id"]): render_unit(s) for s in enabled_services(cfg)}
+    GENERATED_DIR = BASE_DIR / "units"
+    GENERATED_DIR.mkdir(parents=True, exist_ok=True)
     UNIT_DIR.mkdir(parents=True, exist_ok=True)
-    existing = {p.name for p in UNIT_DIR.glob("*.service") if p.is_file()}
-    stale = [name for name in sorted(existing - set(desired)) if _is_generated(UNIT_DIR / name)]
+    def _is_repo_symlink(path):
+        try:
+            return path.is_symlink() and Path(os.path.realpath(path)).parent == GENERATED_DIR
+        except OSError:
+            return False
+
+    # Stale entries: repo symlinks and previously generated regular files
+    # whose service is no longer in the config.
+    stale = []
+    for path in sorted(UNIT_DIR.glob("*.service")):
+        if path.name not in desired and (_is_repo_symlink(path) or _is_generated(path)):
+            stale.append(path.name)
+    # Stale generated files left behind in the repo.
+    stale_repo = [p.name for p in sorted(GENERATED_DIR.glob("*.service"))
+                  if p.name not in desired]
+
     changed = []
     for name, text in sorted(desired.items()):
-        path = UNIT_DIR / name
-        if not path.exists() or path.read_text(encoding="utf-8") != text:
+        repo_path = GENERATED_DIR / name
+        link = UNIT_DIR / name
+        content_ok = repo_path.exists() and repo_path.read_text(encoding="utf-8") == text
+        link_ok = link.is_symlink() and os.readlink(link) == str(repo_path)
+        if not content_ok or not link_ok:
             changed.append(name)
             if not check:
-                path.write_text(text, encoding="utf-8")
+                repo_path.write_text(text, encoding="utf-8")
+                if link.is_symlink() or link.exists():
+                    link.unlink()
+                link.symlink_to(repo_path)
     if check:
-        if changed or stale:
+        if changed or stale or stale_repo:
             for name in changed:
                 print(f"  differs/missing: {UNIT_DIR / name}")
             for name in stale:
                 print(f"  stale (generated, not in config): {UNIT_DIR / name}")
+            for name in stale_repo:
+                print(f"  stale generated file: {GENERATED_DIR / name}")
             print("render --check: units are out of date (run: render)")
             return 1
         print(f"render --check: {len(desired)} unit(s) up to date")
@@ -228,10 +258,15 @@ def render(check=False):
     for name in stale:
         (UNIT_DIR / name).unlink()
         print(f"removed stale unit: {UNIT_DIR / name}")
-    if changed or stale:
+    for name in stale_repo:
+        (GENERATED_DIR / name).unlink()
+        print(f"removed stale generated file: {GENERATED_DIR / name}")
+    if changed or stale or stale_repo:
         subprocess.run(["systemctl", "--user", "daemon-reload"], check=True)
         print(f"rendered {len(desired)} unit(s) from {CONFIG_PATH} "
-              f"({len(changed)} changed, {len(stale)} stale removed); daemon-reloaded")
+              f"into {GENERATED_DIR} (symlinked into {UNIT_DIR}; "
+              f"{len(changed)} changed, {len(stale) + len(stale_repo)} stale removed); "
+              "daemon-reloaded")
     else:
         print(f"render: {len(desired)} unit(s) already up to date")
     return 0
@@ -431,11 +466,30 @@ def cmd_edit():
     if not editor:
         print("no editor found; edit services.json by hand, then run: render", file=sys.stderr)
         return 2
+    if Path(editor).name in ("xed", "mousepad", "gedit", "kate", "kwrite"):
+        # GUI editor: launch detached so it stays open after the invoking
+        # terminal closes and its stderr noise (e.g. xed's harmless
+        # xed_window_get_documents CRITICAL) never reaches the terminal.
+        # Render manually when done editing.
+        subprocess.Popen([editor, str(CONFIG_PATH)],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
+        print(f"Opened {CONFIG_PATH} in {Path(editor).name} (detached). "
+              "Run 'manage-stack.sh render' when done editing.")
+        return 0
     r = _run([editor, str(CONFIG_PATH)])
     if r.returncode != 0:
         print("editor exited non-zero; not re-rendering", file=sys.stderr)
         return r.returncode
     return render()
+
+
+def cmd_edit_gui():
+    editor_py = BASE_DIR / "services-editor.py"
+    if not editor_py.exists():
+        print(f"editor not found: {editor_py}", file=sys.stderr)
+        return 1
+    return subprocess.run([sys.executable, str(editor_py)]).returncode
 
 
 def cmd_is_active(argv):
@@ -484,6 +538,8 @@ def main(argv):
             return cmd_enable_disable("disable", rest)
         if cmd == "edit":
             return cmd_edit()
+        if cmd == "edit-gui":
+            return cmd_edit_gui()
         if cmd == "is-active":
             return cmd_is_active(rest)
         print(f"unknown command: {cmd}", file=sys.stderr)

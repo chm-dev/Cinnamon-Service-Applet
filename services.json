@@ -21,10 +21,10 @@
       "after": "network.target",
       "restart": "on-failure",
       "restart_sec": 5,
-      "health_url": "http://127.0.0.1:8080/",
-      "health_timeout": 60,
       "autostart": false,
-      "enabled": true
+      "enabled": true,
+      "health_url": "http://127.0.0.1:8080/",
+      "health_timeout": 60
     },
     {
       "id": "dsh-web",
@@ -44,10 +44,10 @@
       "after": "network.target",
       "restart": "on-failure",
       "restart_sec": 5,
-      "health_url": "http://192.168.0.70:3080/",
-      "health_timeout": 60,
       "autostart": false,
-      "enabled": true
+      "enabled": true,
+      "health_url": "http://192.168.0.70:3080/",
+      "health_timeout": 60
     }
   ]
 }

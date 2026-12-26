@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Edit Services
+Comment=Visual editor for services.json: one tab per service plus Raw JSON
+Exec=@DAEMON_DIR@/manage-stack.sh edit-gui
+Terminal=false
+Icon=preferences-system
+Categories=Utility;
+StartupNotify=false

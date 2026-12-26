@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Logs: Services
+Comment=Follow the combined systemd journal output of all enabled services
+Exec=@DAEMON_DIR@/manage-stack.sh logs
+Terminal=true
+Icon=utilities-terminal
+Categories=Utility;
+StartupNotify=false

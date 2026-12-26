@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Start Services
+Comment=Start all enabled services from services.json in the background (systemd user services)
+Exec=@DAEMON_DIR@/manage-stack.sh start
+Terminal=false
+Icon=network-server
+Categories=Utility;
+StartupNotify=false
