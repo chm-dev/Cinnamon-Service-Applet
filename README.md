@@ -159,9 +159,23 @@ from `start`/`stop` with no arguments, without deleting its definition.
       "label": "LLA",
       "name": "Llama (glimmer)",
       "description": "Local llama-server (Glimmer Turbo)",
-      "exec": ["/usr/bin/env", "bash", "/home/chm/Build/glimmer-turbo/serve.sh"],
+      "type": "llama-server",
       "working_dir": "/home/chm/Build/glimmer-turbo",
-      "env": { "PORT": "8080", "CTX": "262144" },
+      "env": {},
+      "llama": {
+        "binary": "/home/chm/Build/glimmer-turbo/llama.cpp/build/bin/llama-server",
+        "models_dir": "/home/chm/Build/glimmer-turbo/models",
+        "model": "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+        "draft_model": "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+        "mmproj": "mmproj-Muse-Glimmer-1.5-30B-INT4.gguf",
+        "mmproj_offload": false,
+        "host": "127.0.0.1", "port": 8080, "ctx": 262144,
+        "ngl": 999, "ngld": 999, "np": 1, "fa": true,
+        "ctk": "q8_0", "ctv": "q8_0",
+        "spec_type": "draft-dflash", "dmax": 15, "tree": true, "batch": 1536,
+        "jinja": true, "temp": 1.0, "top_p": 0.95, "top_k": 64,
+        "alias": "muse-glimmer-1.5-30b", "extra_args": []
+      },
       "after": "network.target",
       "restart": "on-failure",
       "restart_sec": 5,
@@ -176,8 +190,15 @@ from `start`/`stop` with no arguments, without deleting its definition.
 
 - `id`: lowercase letters, digits, `. _ -` — becomes `<id>.service`.
 - `label`: 1–6 chars shown in the panel. `name`: menu text.
-- `exec`: argv tokens. `serve.sh` has no shebang, hence the `bash` prefix
-  (systemd's `execve` fails with 203/EXEC otherwise).
+- `exec`: argv tokens for generic services.
+- `"type": "llama-server"` + a `llama` block: every `llama-server` flag is
+  a named parameter (`ctx`, `port`, `batch`, `temp`, `spec_type`, …,
+  `extra_args` for anything else). `render` builds the command and
+  generates `units/<id>.launch.sh` (only for launch-time env: batch,
+  tree drafts, current date — systemd can't run `$(date)`). The old
+  `serve.sh`/`run.sh` are no longer used by the service; they are left
+  untouched in `glimmer-turbo/`. Tweak via `edit-gui` (llama tab) or
+  the Raw JSON tab; `render` applies it, `restart llama-glimmer` starts it.
 - Defaults when omitted: `after=network.target`, `restart=on-failure`,
   `restart_sec=5`, `autostart=false`, `enabled=true`.
 - Max **6** services. `render` refuses more.

@@ -100,9 +100,14 @@ def validate(cfg):
             errors.append(f"{where}: 'label' must be 1-6 chars (panel width)")
         if not s.get("name"):
             errors.append(f"{where}: missing 'name'")
-        exe = s.get("exec")
-        if not isinstance(exe, list) or not exe or not all(isinstance(t, str) and t for t in exe):
-            errors.append(f"{where}: 'exec' must be a non-empty list of command tokens")
+        if s.get("type") == "llama-server":
+            errors.extend(_validate_llama_params(s.get("llama"), where))
+        elif s.get("type") in (None, "generic"):
+            exe = s.get("exec")
+            if not isinstance(exe, list) or not exe or not all(isinstance(t, str) and t for t in exe):
+                errors.append(f"{where}: 'exec' must be a non-empty list of command tokens")
+        else:
+            errors.append(f"{where}: unknown 'type' {s.get('type')!r} (use 'llama-server' or omit)")
         env = s.get("env", {})
         if not isinstance(env, dict) or not all(
             isinstance(k, str) and isinstance(v, (str, int, float)) for k, v in env.items()
@@ -132,6 +137,130 @@ def require_valid(cfg):
     if errors:
         raise ConfigError("invalid config:\n  - " + "\n  - ".join(errors))
     return cfg
+
+
+# ------------------------------------------------------- llama-server type --
+# A service with "type": "llama-server" is rendered from its "llama"
+# parameter block instead of an exec argv list, so every llama-server
+# flag is tweakable in services.json (GUI editor included) without
+# touching any hand-written script.
+LLAMA_DEFAULTS = {
+    "binary": "/home/chm/Build/glimmer-turbo/llama.cpp/build/bin/llama-server",
+    "models_dir": "/home/chm/Build/glimmer-turbo/models",
+    "model": "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+    "draft_model": "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+    "mmproj": "mmproj-Muse-Glimmer-1.5-30B-INT4.gguf",
+    "mmproj_offload": False,
+    "host": "127.0.0.1",
+    "port": 8080,
+    "ctx": 262144,
+    "ngl": 999,
+    "ngld": 999,
+    "np": 1,
+    "fa": True,
+    "ctk": "q8_0",
+    "ctv": "q8_0",
+    "spec_type": "draft-dflash",
+    "dmax": 15,
+    "tree": True,
+    "batch": 1536,
+    "jinja": True,
+    "temp": 1.0,
+    "top_p": 0.95,
+    "top_k": 64,
+    "alias": "muse-glimmer-1.5-30b",
+    "extra_args": [],
+}
+_LLAMA_STR_KEYS = {"binary", "models_dir", "model", "draft_model", "mmproj",
+                   "host", "ctk", "ctv", "spec_type", "alias"}
+_LLAMA_INT_KEYS = {"port", "ctx", "ngl", "ngld", "np", "dmax", "batch", "top_k"}
+_LLAMA_FLOAT_KEYS = {"temp", "top_p"}
+_LLAMA_BOOL_KEYS = {"mmproj_offload", "fa", "tree", "jinja"}
+
+
+def _validate_llama_params(params, where):
+    errors = []
+    if not isinstance(params, dict):
+        return [f"{where}: 'llama' must be an object of parameters"]
+    for key in params:
+        if key not in _LLAMA_STR_KEYS | _LLAMA_INT_KEYS | _LLAMA_FLOAT_KEYS | _LLAMA_BOOL_KEYS | {"extra_args"}:
+            errors.append(f"{where}: unknown llama parameter {key!r}")
+    for key, val in params.items():
+        if key in _LLAMA_STR_KEYS and not isinstance(val, str):
+            errors.append(f"{where}: llama.{key} must be a string")
+        elif key in _LLAMA_INT_KEYS and not isinstance(val, int):
+            errors.append(f"{where}: llama.{key} must be an integer")
+        elif key in _LLAMA_FLOAT_KEYS and not isinstance(val, (int, float)):
+            errors.append(f"{where}: llama.{key} must be a number")
+        elif key in _LLAMA_BOOL_KEYS and not isinstance(val, bool):
+            errors.append(f"{where}: llama.{key} must be true/false")
+        elif key == "extra_args" and (not isinstance(val, list)
+                                      or not all(isinstance(t, str) and t for t in val)):
+            errors.append(f"{where}: llama.extra_args must be a list of flag tokens")
+    return errors
+
+
+def _llama_params(svc):
+    merged = dict(LLAMA_DEFAULTS)
+    merged.update(svc.get("llama", {}))
+    return merged
+
+
+def _llama_model_path(p, key):
+    value = p.get(key, "")
+    if not value:
+        return ""
+    return value if value.startswith("/") else str(Path(p["models_dir"]) / value)
+
+
+def _llama_args(p):
+    """llama-server argv (without the binary and the date kwargs)."""
+    args = ["-m", _llama_model_path(p, "model"),
+            "-ngl", str(p["ngl"])]
+    if p["fa"]:
+        args += ["-fa", "on"]
+    args += ["-np", str(p["np"]), "-c", str(p["ctx"]),
+             "-ctk", p["ctk"], "-ctv", p["ctv"]]
+    if p["draft_model"]:
+        args += ["--model-draft", _llama_model_path(p, "draft_model"),
+                 "-ngld", str(p["ngld"]),
+                 "--spec-type", p["spec_type"],
+                 "--spec-draft-n-max", str(p["dmax"])]
+    if p["jinja"]:
+        args.append("--jinja")
+    args += ["--temp", str(p["temp"]), "--top-p", str(p["top_p"]),
+             "--top-k", str(p["top_k"]), "--host", p["host"],
+             "--port", str(p["port"])]
+    if p["alias"]:
+        args += ["--alias", p["alias"]]
+    if p["mmproj"]:
+        args += ["--mmproj", _llama_model_path(p, "mmproj")]
+        if not p["mmproj_offload"]:
+            args.append("--no-mmproj-offload")
+    return args
+
+
+def _llama_launch_script(svc):
+    """Thin generated launcher: sets the launch-time env (batch, tree
+    drafts, current date for --chat-template-kwargs) then execs
+    llama-server. systemd cannot run $(date), so this 3-line generated
+    file is the only script left — every parameter comes from the
+    'llama' block in services.json."""
+    p = _llama_params(svc)
+    lines = [
+        "#!/usr/bin/env bash",
+        f"# {GENERATED_MARKER} — do not edit by hand.",
+        f"# Launcher for {svc['id']} (llama-server); regenerate: manage-stack.sh render",
+        f"export LLAMA_ARG_BATCH={p['batch']}",
+    ]
+    if p["tree"]:
+        lines += ["export SPEC_TREE_N=32", "export SPEC_TREE_GROW=0.01,0.5,0.8,0.1"]
+    lines.append(r'DATE_KW="{\"current_date\":\"$(date +%F)\"}"')
+    cmd = [shlex.quote(p["binary"])] + [shlex.quote(a) for a in _llama_args(p)]
+    cmd.append('--chat-template-kwargs "$DATE_KW"')
+    cmd += [shlex.quote(a) for a in p["extra_args"]]
+    lines.append("exec " + " ".join(cmd))
+    return "\n".join(lines) + "\n"
 
 
 def enabled_services(cfg):
@@ -185,7 +314,12 @@ def render_unit(svc):
     ]
     if svc.get("working_dir"):
         lines.append(f"WorkingDirectory={svc['working_dir']}")
-    lines.append("ExecStart=" + " ".join(_quote_exec_token(t) for t in svc["exec"]))
+    if svc.get("type") == "llama-server":
+        lines.append(f"# llama-server parameters come from the 'llama' block in "
+                     f"{CONFIG_PATH} (see manage-stack.sh edit-gui)")
+        lines.append(f"ExecStart={BASE_DIR / 'units' / (svc['id'] + '.launch.sh')}")
+    else:
+        lines.append("ExecStart=" + " ".join(_quote_exec_token(t) for t in svc["exec"]))
     for key, val in svc.get("env", {}).items():
         lines.append(f"Environment={key}={_quote_env_value(val)}")
     lines.append(f"Restart={svc.get('restart', 'on-failure')}")
@@ -211,6 +345,8 @@ def render(check=False):
     never touched."""
     cfg = require_valid(load_config())
     desired = {unit_name(s["id"]): render_unit(s) for s in enabled_services(cfg)}
+    desired_scripts = {s["id"] + ".launch.sh": _llama_launch_script(s)
+                       for s in enabled_services(cfg) if s.get("type") == "llama-server"}
     GENERATED_DIR = BASE_DIR / "units"
     GENERATED_DIR.mkdir(parents=True, exist_ok=True)
     UNIT_DIR.mkdir(parents=True, exist_ok=True)
@@ -229,6 +365,8 @@ def render(check=False):
     # Stale generated files left behind in the repo.
     stale_repo = [p.name for p in sorted(GENERATED_DIR.glob("*.service"))
                   if p.name not in desired]
+    stale_scripts = [p.name for p in sorted(GENERATED_DIR.glob("*.launch.sh"))
+                     if p.name not in desired_scripts]
 
     changed = []
     for name, text in sorted(desired.items()):
@@ -243,14 +381,24 @@ def render(check=False):
                 if link.is_symlink() or link.exists():
                     link.unlink()
                 link.symlink_to(repo_path)
+    for name, text in sorted(desired_scripts.items()):
+        repo_path = GENERATED_DIR / name
+        content_ok = repo_path.exists() and repo_path.read_text(encoding="utf-8") == text
+        if not content_ok:
+            changed.append(name)
+            if not check:
+                repo_path.write_text(text, encoding="utf-8")
+                repo_path.chmod(0o755)
     if check:
-        if changed or stale or stale_repo:
+        if changed or stale or stale_repo or stale_scripts:
             for name in changed:
                 print(f"  differs/missing: {UNIT_DIR / name}")
             for name in stale:
                 print(f"  stale (generated, not in config): {UNIT_DIR / name}")
             for name in stale_repo:
                 print(f"  stale generated file: {GENERATED_DIR / name}")
+            for name in stale_scripts:
+                print(f"  stale generated launcher: {GENERATED_DIR / name}")
             print("render --check: units are out of date (run: render)")
             return 1
         print(f"render --check: {len(desired)} unit(s) up to date")
@@ -261,11 +409,14 @@ def render(check=False):
     for name in stale_repo:
         (GENERATED_DIR / name).unlink()
         print(f"removed stale generated file: {GENERATED_DIR / name}")
-    if changed or stale or stale_repo:
+    for name in stale_scripts:
+        (GENERATED_DIR / name).unlink()
+        print(f"removed stale generated launcher: {GENERATED_DIR / name}")
+    if changed or stale or stale_repo or stale_scripts:
         subprocess.run(["systemctl", "--user", "daemon-reload"], check=True)
         print(f"rendered {len(desired)} unit(s) from {CONFIG_PATH} "
               f"into {GENERATED_DIR} (symlinked into {UNIT_DIR}; "
-              f"{len(changed)} changed, {len(stale) + len(stale_repo)} stale removed); "
+              f"{len(changed)} changed, {len(stale) + len(stale_repo) + len(stale_scripts)} stale removed); "
               "daemon-reloaded")
     else:
         print(f"render: {len(desired)} unit(s) already up to date")

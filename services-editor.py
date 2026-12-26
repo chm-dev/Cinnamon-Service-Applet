@@ -88,6 +88,23 @@ def spin(min_v, max_v, value, step=1):
     return s
 
 
+def spin_float(min_v, max_v, value, step=0.05, digits=2):
+    s = Gtk.SpinButton()
+    s.set_hexpand(True)
+    s.set_range(min_v, max_v)
+    s.set_increments(step, step * 10)
+    s.set_digits(digits)
+    s.set_value(value)
+    return s
+
+
+def check(label_text, active):
+    c = Gtk.CheckButton.new_with_label(label_text)
+    c.set_hexpand(True)
+    c.set_active(bool(active))
+    return c
+
+
 def label(text):
     l = Gtk.Label(label=text)
     l.set_halign(Gtk.Align.END)
@@ -213,11 +230,41 @@ class Editor:
         for svc in self.cfg.get("services", []):
             self._build_service_tab(svc)
         self._build_raw_tab()
-        add_btn = Gtk.Button(label="+ Add service")
-        add_btn.set_focus_on_click(False)
-        add_btn.connect("clicked", self.on_add_service)
-        self.notebook.append_page(Gtk.Label(label=""), add_btn)
+        self._build_add_chooser_tab()
         self._update_title()
+
+    def _build_add_chooser_tab(self):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        box.set_margin_top(16)
+        box.set_margin_bottom(16)
+        box.set_margin_start(16)
+        box.set_margin_end(16)
+        heading = Gtk.Label(label="Add a new service")
+        heading.add_css_class("heading")
+        heading.set_halign(Gtk.Align.START)
+        box.append(heading)
+        generic_btn = Gtk.Button(label="Generic service")
+        generic_btn.set_halign(Gtk.Align.START)
+        generic_btn.set_tooltip_text(
+            "Run any command: an exec argv list plus environment variables.")
+        generic_btn.connect("clicked", self.on_add_service, "generic")
+        box.append(generic_btn)
+        generic_hint = Gtk.Label(label="exec argv list + env")
+        generic_hint.set_halign(Gtk.Align.START)
+        generic_hint.add_css_class("dim-label")
+        box.append(generic_hint)
+        llama_btn = Gtk.Button(label="Llama server")
+        llama_btn.set_halign(Gtk.Align.START)
+        llama_btn.set_tooltip_text(
+            "llama-server with a parameter form: models, context, "
+            "sampling, speculative decoding…")
+        llama_btn.connect("clicked", self.on_add_service, "llama-server")
+        box.append(llama_btn)
+        llama_hint = Gtk.Label(label="llama-server parameters (ctx, models, sampling…)")
+        llama_hint.set_halign(Gtk.Align.START)
+        llama_hint.add_css_class("dim-label")
+        box.append(llama_hint)
+        self.notebook.append_page(box, Gtk.Label(label="+ Add"))
 
     def _update_title(self):
         self.window.set_title(("*" if self._dirty else "") + "Services Editor")
@@ -261,7 +308,19 @@ class Editor:
         version.add_css_class("dim-label")
         grid.attach(label("Config version:"), 0, 3, 1, 1)
         grid.attach(version, 1, 3, 1, 1)
-        self.notebook.append_page(grid, Gtk.Label(label="General"))
+        self.notebook.append_page(self._scrollable(grid),
+                                  Gtk.Label(label="General"))
+
+    @staticmethod
+    def _scrollable(child):
+        """Wrap a form page in a ScrolledWindow so tall forms (the
+        llama parameter form) stay reachable in a short window."""
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
+        scroll.set_hexpand(True)
+        scroll.set_vexpand(True)
+        scroll.set_child(child)
+        return scroll
 
     # ------------------------------------------------------- service tabs --
     def _build_service_tab(self, svc):
@@ -296,10 +355,13 @@ class Editor:
         f["name"] = put("name:", entry("My Service", svc.get("name", "")))
         f["description"] = put("description:", entry("Optional description",
                                                      svc.get("description", "")))
-        exec_view, f["exec"] = placeholder_textview(
-            "/usr/bin/env\nbash\n/path/to/script.sh", min_height=72)
-        put_wide("exec (one token per line):", exec_view)
-        tv_set(f["exec"], "\n".join(svc.get("exec", [])))
+        if svc.get("type") == "llama-server":
+            f["params"] = self._build_llama_params(put, put_wide, svc)
+        else:
+            exec_view, f["exec"] = placeholder_textview(
+                "/usr/bin/env\nbash\n/path/to/script.sh", min_height=72)
+            put_wide("exec (one token per line):", exec_view)
+            tv_set(f["exec"], "\n".join(svc.get("exec", [])))
         env_view, f["env"] = placeholder_textview("PORT=8080\nCTX=262144",
                                                   min_height=72)
         put_wide("env (one KEY=VALUE per line):", env_view)
@@ -339,27 +401,95 @@ class Editor:
         grid.attach(remove_btn, 1, row, 1, 1)
 
         for w in f.values():
-            if isinstance(w, Gtk.TextView):
-                w.get_buffer().connect("changed", self._mark_dirty)
-            elif isinstance(w, Gtk.CheckButton):
-                w.connect("notify::active", self._mark_dirty)
-            elif isinstance(w, Gtk.DropDown):
-                w.connect("notify::selected", self._mark_dirty)
-            elif isinstance(w, Gtk.Entry) or isinstance(w, Gtk.SpinButton):
-                w.connect("changed", self._mark_dirty)
+            if isinstance(w, dict):  # params sub-form
+                for pw in w.values():
+                    self._watch_widget(pw)
+            else:
+                self._watch_widget(w)
 
         tab_label = Gtk.Label(label=svc.get("label") or svc.get("id") or "?")
-        self.notebook.append_page(grid, tab_label)
+        self.notebook.append_page(self._scrollable(grid), tab_label)
         f["tab_label"] = tab_label
         f["_svc"] = svc
         self._forms.append(f)
 
+    def _watch_widget(self, w):
+        if isinstance(w, Gtk.TextView):
+            w.get_buffer().connect("changed", self._mark_dirty)
+        elif isinstance(w, Gtk.CheckButton):
+            w.connect("notify::active", self._mark_dirty)
+        elif isinstance(w, Gtk.DropDown):
+            w.connect("notify::selected", self._mark_dirty)
+        elif isinstance(w, Gtk.Entry) or isinstance(w, Gtk.SpinButton):
+            w.connect("changed", self._mark_dirty)
+
+    def _build_llama_params(self, put, put_wide, svc):
+        """Form for a 'llama-server' service's parameter block. Values
+        fall back to stackctl.LLAMA_DEFAULTS for keys not yet in the
+        config, so older configs still render a complete form."""
+        p = dict(stackctl.LLAMA_DEFAULTS)
+        p.update(svc.get("llama", {}) or {})
+        hint = Gtk.Label(label="llama-server parameters (rendered into the "
+                               "unit + launcher by manage-stack.sh render)")
+        hint.set_halign(Gtk.Align.START)
+        hint.add_css_class("dim-label")
+        put("type:", hint)
+        f = {}
+        f["binary"] = put("binary:", entry("/path/to/llama-server", p["binary"]))
+        f["models_dir"] = put("models dir:", entry("/path/to/models", p["models_dir"]))
+        f["model"] = put("model file:", entry("model.gguf", p["model"]))
+        f["draft_model"] = put("draft model:", entry("draft.gguf", p["draft_model"]))
+        f["mmproj"] = put("mmproj file:", entry("mmproj.gguf", p["mmproj"]))
+        f["mmproj_offload"] = put("offload mmproj:",
+                                  check("Offload mmproj to GPU", p["mmproj_offload"]))
+        f["host"] = put("host:", entry("127.0.0.1", p["host"]))
+        f["port"] = put("port:", spin(1, 65535, int(p["port"])))
+        f["ctx"] = put("context (ctx):", spin(1024, 1048576, int(p["ctx"])))
+        f["ngl"] = put("GPU layers (ngl):", spin(0, 9999, int(p["ngl"])))
+        f["ngld"] = put("draft GPU layers:", spin(0, 9999, int(p["ngld"])))
+        f["np"] = put("parallel slots (np):", spin(1, 16, int(p["np"])))
+        f["fa"] = put("flash attention:", check("Enable -fa on", p["fa"]))
+        f["ctk"] = put("K cache type:", entry("q8_0", p["ctk"]))
+        f["ctv"] = put("V cache type:", entry("q8_0", p["ctv"]))
+        f["spec_type"] = put("spec type:", entry("draft-dflash", p["spec_type"]))
+        f["dmax"] = put("spec draft n-max:", spin(1, 128, int(p["dmax"])))
+        f["tree"] = put("tree drafts:", check("Use tree drafts (SPEC_TREE_*)", p["tree"]))
+        f["batch"] = put("batch:", spin(1, 8192, int(p["batch"])))
+        f["jinja"] = put("jinja template:", check("Use --jinja", p["jinja"]))
+        f["temp"] = put("temperature:", spin_float(0.0, 2.0, float(p["temp"]), 0.05))
+        f["top_p"] = put("top-p:", spin_float(0.0, 1.0, float(p["top_p"]), 0.01))
+        f["top_k"] = put("top-k:", spin(0, 256, int(p["top_k"])))
+        f["alias"] = put("alias:", entry("my-alias", p["alias"]))
+        extra_view, f["extra_args"] = placeholder_textview(
+            "--lora /path/to/adapter.gguf", min_height=48)
+        put_wide("extra args (one flag per line):", extra_view)
+        tv_set(f["extra_args"], "\n".join(p.get("extra_args", [])))
+        return f
+
+    def _collect_before_rebuild(self):
+        """Preserve unsaved form edits before a notebook rebuild.
+        Returns False (and shows why) if the Raw JSON tab is dirty or
+        the forms don't collect cleanly."""
+        if self._raw_dirty:
+            self._set_status("Save or Reload the Raw JSON tab before "
+                             "adding/removing services", error=True)
+            return False
+        if self._dirty:
+            err = self._collect_forms()
+            if err:
+                self._set_status(err, error=True)
+                return False
+        return True
+
     def _on_remove_service(self, _btn, form):
-        svc = form["_svc"]
-        self.cfg["services"] = [s for s in self.cfg["services"] if s is not svc]
+        if not self._collect_before_rebuild():
+            return
+        sid = form["_svc"].get("id")
+        self.cfg["services"] = [s for s in self.cfg["services"]
+                                if s.get("id") != sid]
         self._dirty = True
         self._rebuild_notebook()
-        self._set_status(f"Removed {svc.get('id', '?')} (not saved yet — "
+        self._set_status(f"Removed {sid} (not saved yet — "
                          "Save to apply, Reload to undo)", error=True)
 
     # ------------------------------------------------------------ Raw JSON --
@@ -388,9 +518,11 @@ class Editor:
         self.notebook.append_page(scroll, Gtk.Label(label="Raw JSON"))
 
     # -------------------------------------------------------------- actions --
-    def on_add_service(self, _btn):
+    def on_add_service(self, _btn, service_type="generic"):
         if len(self.cfg.get("services", [])) >= stackctl.MAX_SERVICES:
             self._set_status(f"Maximum of {stackctl.MAX_SERVICES} services reached", error=True)
+            return
+        if not self._collect_before_rebuild():
             return
         taken = {s.get("id") for s in self.cfg["services"]}
         base, n = "new-service", 2
@@ -398,13 +530,26 @@ class Editor:
         while sid in taken:
             sid = f"{base}-{n}"
             n += 1
-        self.cfg["services"].append({
-            "id": sid, "label": "NEW", "name": "New Service",
-            "description": "", "exec": ["/bin/true"],
-            "working_dir": str(Path.home()), "env": {},
-            "after": "network.target", "restart": "on-failure",
-            "restart_sec": 5, "autostart": False, "enabled": True,
-        })
+        if service_type == "llama-server":
+            llama = dict(stackctl.LLAMA_DEFAULTS)
+            llama["extra_args"] = []
+            self.cfg["services"].append({
+                "id": sid, "label": "LLM", "name": "Llama Server",
+                "description": "Local llama-server",
+                "type": "llama-server",
+                "working_dir": str(Path(llama["models_dir"]).parent),
+                "env": {}, "llama": llama,
+                "after": "network.target", "restart": "on-failure",
+                "restart_sec": 5, "autostart": False, "enabled": True,
+            })
+        else:
+            self.cfg["services"].append({
+                "id": sid, "label": "NEW", "name": "New Service",
+                "description": "", "exec": ["/bin/true"],
+                "working_dir": str(Path.home()), "env": {},
+                "after": "network.target", "restart": "on-failure",
+                "restart_sec": 5, "autostart": False, "enabled": True,
+            })
         self._dirty = True
         self._rebuild_notebook()
         self.notebook.set_current_page(len(self.cfg["services"]))  # General=0, then services
@@ -428,8 +573,6 @@ class Editor:
                 "label": f["label"].get_text().strip(),
                 "name": f["name"].get_text().strip(),
                 "description": f["description"].get_text().strip(),
-                "exec": [ln.strip() for ln in tv_text(f["exec"]).splitlines()
-                         if ln.strip()],
                 "working_dir": f["working_dir"].get_text().strip() or str(Path.home()),
                 "env": {},
                 "after": f["after"].get_text().strip() or "network.target",
@@ -438,6 +581,40 @@ class Editor:
                 "autostart": f["autostart"].get_active(),
                 "enabled": f["enabled"].get_active(),
             }
+            if "params" in f:
+                svc["type"] = "llama-server"
+                pf = f["params"]
+                svc["llama"] = {
+                    "binary": pf["binary"].get_text().strip(),
+                    "models_dir": pf["models_dir"].get_text().strip(),
+                    "model": pf["model"].get_text().strip(),
+                    "draft_model": pf["draft_model"].get_text().strip(),
+                    "mmproj": pf["mmproj"].get_text().strip(),
+                    "mmproj_offload": pf["mmproj_offload"].get_active(),
+                    "host": pf["host"].get_text().strip(),
+                    "port": pf["port"].get_value_as_int(),
+                    "ctx": pf["ctx"].get_value_as_int(),
+                    "ngl": pf["ngl"].get_value_as_int(),
+                    "ngld": pf["ngld"].get_value_as_int(),
+                    "np": pf["np"].get_value_as_int(),
+                    "fa": pf["fa"].get_active(),
+                    "ctk": pf["ctk"].get_text().strip(),
+                    "ctv": pf["ctv"].get_text().strip(),
+                    "spec_type": pf["spec_type"].get_text().strip(),
+                    "dmax": pf["dmax"].get_value_as_int(),
+                    "tree": pf["tree"].get_active(),
+                    "batch": pf["batch"].get_value_as_int(),
+                    "jinja": pf["jinja"].get_active(),
+                    "temp": pf["temp"].get_value(),
+                    "top_p": pf["top_p"].get_value(),
+                    "top_k": pf["top_k"].get_value_as_int(),
+                    "alias": pf["alias"].get_text().strip(),
+                    "extra_args": [ln.strip() for ln in tv_text(pf["extra_args"]).splitlines()
+                                   if ln.strip()],
+                }
+            else:
+                svc["exec"] = [ln.strip() for ln in tv_text(f["exec"]).splitlines()
+                               if ln.strip()]
             for ln in tv_text(f["env"]).splitlines():
                 ln = ln.strip()
                 if not ln:

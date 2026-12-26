@@ -138,7 +138,9 @@ class StackStatusApplet extends Applet.Applet {
             return null;
         const svcs = cfg.services.filter(s => s && s.enabled !== false &&
             typeof s.id === 'string' && typeof s.label === 'string' &&
-            typeof s.name === 'string' && Array.isArray(s.exec) && s.exec.length > 0)
+            typeof s.name === 'string' &&
+            ((Array.isArray(s.exec) && s.exec.length > 0) ||
+             (s.type === 'llama-server' && s.llama && typeof s.llama === 'object')))
             .slice(0, MAX_SERVICES);
         if (!svcs.length)
             return null;

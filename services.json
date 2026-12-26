@@ -8,21 +8,41 @@
       "label": "LLA",
       "name": "Llama (glimmer)",
       "description": "Local llama-server (Glimmer Turbo)",
-      "exec": [
-        "/usr/bin/env",
-        "bash",
-        "/home/chm/Build/glimmer-turbo/serve.sh"
-      ],
-      "working_dir": "/home/chm/Build/glimmer-turbo",
-      "env": {
-        "PORT": "8080",
-        "CTX": "262144"
-      },
+      "working_dir": "/home/chm",
+      "env": {},
       "after": "network.target",
       "restart": "on-failure",
       "restart_sec": 5,
       "autostart": false,
       "enabled": true,
+      "type": "llama-server",
+      "llama": {
+        "binary": "/home/chm/Build/glimmer-turbo/llama.cpp/build/bin/llama-server",
+        "models_dir": "/home/chm/Build/glimmer-turbo/models",
+        "model": "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+        "draft_model": "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+        "mmproj": "mmproj-Muse-Glimmer-1.5-30B-INT4.gguf",
+        "mmproj_offload": false,
+        "host": "127.0.0.1",
+        "port": 8080,
+        "ctx": 262144,
+        "ngl": 999,
+        "ngld": 999,
+        "np": 1,
+        "fa": true,
+        "ctk": "q8_0",
+        "ctv": "q8_0",
+        "spec_type": "draft-dflash",
+        "dmax": 15,
+        "tree": true,
+        "batch": 1536,
+        "jinja": true,
+        "temp": 1.0,
+        "top_p": 0.95,
+        "top_k": 64,
+        "alias": "muse-glimmer-1.5-30b",
+        "extra_args": []
+      },
       "health_url": "http://127.0.0.1:8080/",
       "health_timeout": 60
     },
@@ -31,12 +51,6 @@
       "label": "DSH",
       "name": "DSH web",
       "description": "DeepSeek Harness web UI",
-      "exec": [
-        "/home/chm/.nvm/versions/node/v27.0.0-alpha.0.5.0/bin/dsh",
-        "web",
-        "--host",
-        "192.168.0.70"
-      ],
       "working_dir": "/home/chm",
       "env": {
         "PATH": "/home/chm/.nvm/versions/node/v27.0.0-alpha.0.5.0/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
@@ -46,6 +60,12 @@
       "restart_sec": 5,
       "autostart": false,
       "enabled": true,
+      "exec": [
+        "/home/chm/.nvm/versions/node/v27.0.0-alpha.0.5.0/bin/dsh",
+        "web",
+        "--host",
+        "192.168.0.70"
+      ],
       "health_url": "http://192.168.0.70:3080/",
       "health_timeout": 60
     }
