@@ -21,10 +21,11 @@ const DEFAULT_TERMINAL = 'velocitty';
 const COLOR_ON = '#3fb950';
 const COLOR_OFF = '#e5484d';
 // Stack vertically only when the panel is tall enough for every row:
-// ~16px pitch per row, and never below 32px. With 6 services the panel
-// is essentially never tall enough, so they stay side by side.
+// services are grouped in columns of at most 2, so a 32px panel (two
+// ~16px rows) is enough at any service count: 4 services become
+// 2 columns x 2 rows, 5 become 2+2+1, etc.
 const STACK_MIN_HEIGHT = 32;
-const STACK_ROW_PITCH = 16;
+const STACK_MAX_PER_COLUMN = 2;
 
 class StackStatusApplet extends Applet.Applet {
     constructor(metadata, orientation, panelHeight, instanceId) {
@@ -34,11 +35,12 @@ class StackStatusApplet extends Applet.Applet {
         this._dots = {};         // unit -> St.Label (coloured ● glyph)
         this._labels = {};       // unit -> St.Label (short label)
         this._groups = [];
+        this._columns = [];      // St.BoxLayout columns holding the groups
         this._timeoutId = 0;
         this._terminal = DEFAULT_TERMINAL;
         this._pollSeconds = DEFAULT_POLL_SECONDS;
         this._configMtime = -1;  // mtime of the config we last built from
-        this._stacked = false;
+        this._stacked = null;    // null until the first _applyLayout()
         this._services = [];
 
         this._loadConfig();
@@ -190,9 +192,10 @@ class StackStatusApplet extends Applet.Applet {
 
     // --- widgets ---------------------------------------------------------------
     _buildWidgets(panelHeight) {
-        // Drop previous groups.
-        for (const group of this._groups)
-            this.actor.remove_child(group);
+        // Drop previous columns (and with them, the groups inside).
+        for (const col of this._columns)
+            this.actor.remove_child(col);
+        this._columns = [];
         this._groups = [];
         this._dots = {};
         this._labels = {};
@@ -200,10 +203,9 @@ class StackStatusApplet extends Applet.Applet {
         // before the next refresh.
         const prevState = this._state;
 
-        // Groups go directly on this.actor (the applet's own BoxLayout),
-        // like every built-in applet does; _applyLayout() flips the actor
-        // between horizontal and vertical. Each group expands and centres
-        // itself, so the rows stay centred in both modes.
+        // Groups are distributed into columns by _distributeColumns():
+        // one per column in a short panel, up to two per column in a
+        // tall one. Each group expands and centres itself.
         for (const svc of this._services) {
             // Expand + centre via actor properties: this St.BoxLayout GIR
             // exposes neither add(params) nor pack_start, so the layout
@@ -232,10 +234,13 @@ class StackStatusApplet extends Applet.Applet {
             group.add_child(dot);
             group.add_child(label);
             this._groups.push(group);
-            this.actor.add_child(group);
         }
         this._state = prevState;
         this._built = true;
+        // Force a full redistribution: the columns were just removed
+        // above, and _applyLayout only re-distributes on a mode change —
+        // without this, a config-reload rebuild left the actor empty.
+        this._stacked = null;
         this._applyLayout(panelHeight);
     }
 
@@ -244,14 +249,43 @@ class StackStatusApplet extends Applet.Applet {
                       'color: ' + (on ? COLOR_ON : COLOR_OFF) + ';');
     }
 
-    // Re-arrange horizontal <-> stacked according to the panel height.
+    // Distribute the service groups into columns: one group per column
+    // in a short panel, up to STACK_MAX_PER_COLUMN per column when tall.
+    _distributeColumns() {
+        for (const col of this._columns) {
+            this.actor.remove_child(col);
+            for (const child of col.get_children())
+                col.remove_child(child);
+        }
+        this._columns = [];
+        this.actor.set_vertical(false);
+        this.actor.set_style('spacing: 8px;');
+        const perColumn = this._stacked ? STACK_MAX_PER_COLUMN : 1;
+        for (let i = 0; i < this._groups.length; i += perColumn) {
+            const col = new St.BoxLayout({
+                vertical: true,
+                x_expand: true,
+                y_expand: true,
+                x_align: Clutter.ActorAlign.CENTER,
+                y_align: Clutter.ActorAlign.CENTER,
+            });
+            col.set_style('spacing: 0px;');
+            for (const group of this._groups.slice(i, i + perColumn))
+                col.add_child(group);
+            this._columns.push(col);
+            this.actor.add_child(col);
+        }
+    }
+
+    // Re-arrange column grouping according to the panel height.
     _applyLayout(height) {
         if (!this._built)
             return;
-        this._stacked = height >= STACK_MIN_HEIGHT &&
-            height >= this._services.length * STACK_ROW_PITCH;
-        this.actor.set_vertical(this._stacked);
-        this.actor.set_style('spacing: ' + (this._stacked ? '0px' : '8px') + ';');
+        const stacked = height >= STACK_MIN_HEIGHT;
+        if (stacked !== this._stacked) {
+            this._stacked = stacked;
+            this._distributeColumns();
+        }
         for (const svc of this._services) {
             this._setDotStyle(this._dots[svc.unit], !!this._state[svc.unit]);
             this._labels[svc.unit].set_style(
@@ -338,7 +372,7 @@ class StackStatusApplet extends Applet.Applet {
     // Top-level (not inside any submenu) edit entry point. The GUI editor
     // has a Raw JSON tab, so there is no separate raw-JSON menu item.
     _addEditItems(menu) {
-        const gui = new PopupMenu.PopupMenuItem('Edit services (GUI)…');
+        const gui = new PopupMenu.PopupMenuItem('Edit services…');
         gui.connect('activate', () => this._run([MANAGE_SCRIPT, 'edit-gui']));
         menu.addMenuItem(gui);
     }

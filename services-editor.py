@@ -176,9 +176,18 @@ class Editor:
         else:
             self.window.set_child(vbox)
 
-        key = Gtk.EventControllerKey()
-        key.connect("key-pressed", self._on_key)
-        self.window.add_controller(key)
+        # Ctrl+S via a ShortcutController (the idiomatic GTK4 way; a raw
+        # key-pressed handler is easy to get wrong). CallbackAction is
+        # used because Gtk.ActivateAction's constructor is unusable in
+        # these PyGObject bindings.
+        save_action = Gio.SimpleAction.new("save")
+        save_action.connect("activate", lambda *_: self.on_save())
+        self.window.add_action(save_action)
+        shortcuts = Gtk.ShortcutController.new()
+        shortcuts.add_shortcut(Gtk.Shortcut.new(
+            Gtk.KeyvalTrigger.new(Gdk.KEY_s, Gdk.ModifierType.CONTROL_MASK),
+            Gtk.CallbackAction.new(lambda *_: self.on_save(), None)))
+        self.window.add_controller(shortcuts)
 
         self.reload_from_disk()
         self.window.present()
@@ -481,14 +490,6 @@ class Editor:
             self._set_status("Saved, but render failed:\n" + (result.stdout + result.stderr).strip(),
                              error=True)
             self._rebuild_notebook()
-
-    def _on_key(self, _controller, keyval, _keycode):
-        if (keyval == Gdk.KEY_s and
-                _controller.get_modifier_state() & Gdk.ModifierType.CONTROL_MASK):
-            self.on_save()
-            return True
-        return False
-
 
 def main():
     app_cls = Adw.Application if Adw else Gtk.Application
