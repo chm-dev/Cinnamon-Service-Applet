@@ -28,6 +28,7 @@ Usage:
   manage-stack.sh set <id> KEY=VALUE      set env var, re-render, restart if active
   manage-stack.sh unset <id> KEY          remove env var, re-render, restart if active
   manage-stack.sh enable|disable [id ...] enable autostart services
+  manage-stack.sh hide|unhide <id>          hide from (or show in) the panel applet
   manage-stack.sh edit                    edit services.json, then render
   manage-stack.sh edit-gui                visual editor (GTK4 tabs per service + Raw JSON)
   manage-stack.sh is-active <id>
@@ -129,6 +130,8 @@ def validate(cfg):
             errors.append(f"{where}: 'autostart' must be true/false")
         if "enabled" in s and not isinstance(s["enabled"], bool):
             errors.append(f"{where}: 'enabled' must be true/false")
+        if "hidden" in s and not isinstance(s["hidden"], bool):
+            errors.append(f"{where}: 'hidden' must be true/false")
     return errors
 
 
@@ -491,11 +494,12 @@ def cmd_logs(ids):
 
 def cmd_list():
     cfg = require_valid(load_config())
-    print(f"{'LABEL':<7} {'ID':<20} {'NAME':<26} {'ENABLED':<8} {'AUTOSTART':<10} STATE")
+    print(f"{'LABEL':<7} {'ID':<20} {'NAME':<26} {'ENABLED':<8} {'HIDDEN':<7} {'AUTOSTART':<10} STATE")
     for s in cfg["services"]:
         state = "active" if is_active(s["id"]) else "inactive"
         print(f"{s.get('label', '?'):<7} {s['id']:<20} {s.get('name', ''):<26} "
-              f"{str(s.get('enabled', True)):<8} {str(s.get('autostart', False)):<10} {state}")
+              f"{str(s.get('enabled', True)):<8} {str(s.get('hidden', False)):<7} "
+              f"{str(s.get('autostart', False)):<10} {state}")
     print(f"config: {CONFIG_PATH}  (max {MAX_SERVICES} services)")
 
 
@@ -524,6 +528,8 @@ def cmd_add(argv):
     p.add_argument("--health-timeout", type=int, default=60)
     p.add_argument("--autostart", action="store_true")
     p.add_argument("--disabled", action="store_true")
+    p.add_argument("--hidden", action="store_true",
+                   help="keep the service out of the panel applet (still rendered/startable)")
     a = p.parse_args(argv)
     cfg = require_valid(load_config())
     if any(s.get("id") == a.id for s in cfg["services"]):
@@ -543,7 +549,7 @@ def cmd_add(argv):
         "working_dir": a.workdir or str(Path.home()),
         "env": env,
         "after": a.after, "restart": a.restart, "restart_sec": a.restart_sec,
-        "autostart": a.autostart, "enabled": not a.disabled,
+        "autostart": a.autostart, "enabled": not a.disabled, "hidden": a.hidden,
     }
     if a.health_url:
         svc["health_url"] = a.health_url
@@ -609,6 +615,19 @@ def cmd_enable_disable(action, ids):
     if not units:
         return 2
     return _run(["systemctl", "--user", action, *units]).returncode
+
+
+def cmd_hide_unhide(action, argv):
+    """Toggle 'hidden' (applet visibility only). The unit is still
+    rendered and the service stays startable; re-rendering a visibility
+    flag changes no unit, so nothing is restarted."""
+    if not argv:
+        raise ConfigError(f"usage: {action} <id>")
+    cfg = require_valid(load_config())
+    svc = find_service(cfg, argv[0])
+    svc["hidden"] = action == "hide"
+    _save_and_render(cfg)
+    print(f"{argv[0]!r} {'hidden from' if action == 'hide' else 'shown in'} the panel applet")
 
 
 def cmd_edit():
@@ -687,6 +706,9 @@ def main(argv):
             return cmd_enable_disable("enable", rest)
         if cmd == "disable":
             return cmd_enable_disable("disable", rest)
+        if cmd in ("hide", "unhide"):
+            cmd_hide_unhide(cmd, rest)
+            return 0
         if cmd == "edit":
             return cmd_edit()
         if cmd == "edit-gui":

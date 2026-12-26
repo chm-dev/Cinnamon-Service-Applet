@@ -393,6 +393,13 @@ class Editor:
         grid.attach(Gtk.Label(), 0, row, 1, 1)
         grid.attach(f["enabled"], 1, row, 1, 1)
         row += 1
+        f["hidden"] = Gtk.CheckButton.new_with_label(
+            "Hidden (not shown in panel applet)")
+        f["hidden"].set_hexpand(True)
+        f["hidden"].set_active(bool(svc.get("hidden", False)))
+        grid.attach(Gtk.Label(), 0, row, 1, 1)
+        grid.attach(f["hidden"], 1, row, 1, 1)
+        row += 1
 
         remove_btn = Gtk.Button(label="Remove this service")
         remove_btn.set_halign(Gtk.Align.START)
@@ -540,7 +547,7 @@ class Editor:
                 "working_dir": str(Path(llama["models_dir"]).parent),
                 "env": {}, "llama": llama,
                 "after": "network.target", "restart": "on-failure",
-                "restart_sec": 5, "autostart": False, "enabled": True,
+                "restart_sec": 5, "autostart": False, "enabled": True, "hidden": False,
             })
         else:
             self.cfg["services"].append({
@@ -548,7 +555,7 @@ class Editor:
                 "description": "", "exec": ["/bin/true"],
                 "working_dir": str(Path.home()), "env": {},
                 "after": "network.target", "restart": "on-failure",
-                "restart_sec": 5, "autostart": False, "enabled": True,
+                "restart_sec": 5, "autostart": False, "enabled": True, "hidden": False,
             })
         self._dirty = True
         self._rebuild_notebook()
@@ -580,6 +587,7 @@ class Editor:
                 "restart_sec": f["restart_sec"].get_value_as_int(),
                 "autostart": f["autostart"].get_active(),
                 "enabled": f["enabled"].get_active(),
+                "hidden": f["hidden"].get_active(),
             }
             if "params" in f:
                 svc["type"] = "llama-server"

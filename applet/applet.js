@@ -136,22 +136,28 @@ class StackStatusApplet extends Applet.Applet {
         const cfg = this._readConfig();
         if (!cfg)
             return null;
+        // 'hidden': true keeps the service in the config (still rendered
+        // and startable via manage-stack.sh) but out of this applet.
         const svcs = cfg.services.filter(s => s && s.enabled !== false &&
+            s.hidden !== true &&
             typeof s.id === 'string' && typeof s.label === 'string' &&
             typeof s.name === 'string' &&
             ((Array.isArray(s.exec) && s.exec.length > 0) ||
              (s.type === 'llama-server' && s.llama && typeof s.llama === 'object')))
             .slice(0, MAX_SERVICES);
-        if (!svcs.length)
-            return null;
+        // An empty list is a valid result (e.g. everything hidden), not a
+        // parse failure: only a missing/unparseable config returns null,
+        // so the caller can fall back without resurrecting hidden services.
         return svcs.map(s => ({
             id: s.id, label: s.label, name: s.name, unit: s.id + '.service',
         }));
     }
 
-    // Initial load: fall back to the built-in list if the config is unusable.
+    // Initial load: fall back to the built-in list only if the config is
+    // unusable (null); an empty parsed list means everything is hidden.
     _loadConfig() {
-        this._services = this._parseServices() || FALLBACK_SERVICES.slice();
+        const parsed = this._parseServices();
+        this._services = (parsed === null) ? FALLBACK_SERVICES.slice() : parsed;
         try {
             this._configMtime = this._configMtimeNow();
         } catch (e) {
@@ -175,7 +181,7 @@ class StackStatusApplet extends Applet.Applet {
             return;
         this._configMtime = mtime; // accept even a bad parse: don't thrash
         const svcs = this._parseServices();
-        if (!svcs) {
+        if (svcs === null) {
             global.logError('stack-status: ignoring unusable ' + CONFIG_PATH +
                             ' on reload, keeping current services');
             return;

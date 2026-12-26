@@ -146,6 +146,13 @@ is involved at runtime, so systemd runs exactly what you wrote. Use
 login). `enabled: false` in the JSON hides a service from the applet and
 from `start`/`stop` with no arguments, without deleting its definition.
 
+**Hidden** is a third, applet-only state: `"hidden": true` (or
+`add --hidden`, `hide <id>`, the editor's *Hidden* checkbox) keeps the
+service in the config, its unit still rendered and startable by name, but
+out of the panel applet — no dot, no menu entry. `unhide <id>` brings it
+back. Hidden services still count toward `start`/`stop` with no arguments
+(they are `enabled`); hiding only changes what the panel shows.
+
 ## Config format (`services.json`)
 
 ```json
@@ -200,13 +207,15 @@ from `start`/`stop` with no arguments, without deleting its definition.
   untouched in `glimmer-turbo/`. Tweak via `edit-gui` (llama tab) or
   the Raw JSON tab; `render` applies it, `restart llama-glimmer` starts it.
 - Defaults when omitted: `after=network.target`, `restart=on-failure`,
-  `restart_sec=5`, `autostart=false`, `enabled=true`.
+  `restart_sec=5`, `autostart=false`, `enabled=true`, `hidden=false`
+  (hidden services are excluded from the applet only — see above).
 - Max **6** services. `render` refuses more.
 
 ## Panel applet
 
 Reads `services.json` on load and re-checks its mtime every poll, so
-adding/removing a service appears without restarting Cinnamon. Layout:
+adding/removing a service appears without restarting Cinnamon. Services
+with `"hidden": true` are not shown at all (dots or menus). Layout:
 side-by-side normally; stacked vertically when the panel is tall enough
 for every row (~16px per row, min 32px) — with 6 services it stays
 horizontal. Left/right-click menus: one submenu per service
