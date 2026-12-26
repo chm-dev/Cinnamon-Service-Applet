@@ -1,0 +1,53 @@
+{
+  "version": 1,
+  "terminal": "velocitty",
+  "poll_seconds": 5,
+  "services": [
+    {
+      "id": "llama-glimmer",
+      "label": "LLA",
+      "name": "Llama (glimmer)",
+      "description": "Local llama-server (Glimmer Turbo)",
+      "exec": [
+        "/usr/bin/env",
+        "bash",
+        "/home/chm/Build/glimmer-turbo/serve.sh"
+      ],
+      "working_dir": "/home/chm/Build/glimmer-turbo",
+      "env": {
+        "PORT": "8080",
+        "CTX": "262144"
+      },
+      "after": "network.target",
+      "restart": "on-failure",
+      "restart_sec": 5,
+      "health_url": "http://127.0.0.1:8080/",
+      "health_timeout": 60,
+      "autostart": false,
+      "enabled": true
+    },
+    {
+      "id": "dsh-web",
+      "label": "DSH",
+      "name": "DSH web",
+      "description": "DeepSeek Harness web UI",
+      "exec": [
+        "/home/chm/.nvm/versions/node/v27.0.0-alpha.0.5.0/bin/dsh",
+        "web",
+        "--host",
+        "192.168.0.70"
+      ],
+      "working_dir": "/home/chm",
+      "env": {
+        "PATH": "/home/chm/.nvm/versions/node/v27.0.0-alpha.0.5.0/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+      },
+      "after": "network.target",
+      "restart": "on-failure",
+      "restart_sec": 5,
+      "health_url": "http://192.168.0.70:3080/",
+      "health_timeout": 60,
+      "autostart": false,
+      "enabled": true
+    }
+  ]
+}
